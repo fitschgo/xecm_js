@@ -55,7 +55,7 @@ class CSRestAPI {
    * @param {string} apimClientSecret The client_secret
    * @param {string} apimScope The scope - i.e. api://<uid>/.default
    */
-  constructor(loginType, loginUrl, userOrClientId, pwOrClientSecret, verifySSL, logger, apimLoginUrl, apimGrantType, apimClientId, apimClientSecret, apimScope) {
+  constructor(loginType, loginUrl, userOrClientId, pwOrClientSecret, verifySSL, logger, apimLoginUrl='', apimGrantType='', apimClientId='', apimClientSecret='', apimScope='') {
     try {
         this._logger = logger || null;
         this._verifySSL = verifySSL;
@@ -509,7 +509,7 @@ class CSRestAPI {
           if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
             console.info('Create Azure APIM Token clientId and clientSecret.');
           }
-          this._ticket = await this._apimToken(this._apimClientId, this._apimClientSecret);
+          this._apimBearerToken = await this._apimToken(this._apimClientId, this._apimClientSecret);
           if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
             console.info('APIM Bearer Token created.');
           }
@@ -548,6 +548,9 @@ class CSRestAPI {
     let error_message = "";
     let otcsticket = "";
     let apiendpoint = "api/v1/auth";
+    if (this._apimEnabled) {
+      apiendpoint = "v1/auth";
+    }
     try {
       let params = { "username": username, "password": password };
       let post_data = this._getUrlEncodedData(params);
@@ -600,6 +603,9 @@ class CSRestAPI {
     let error_message = "";
     let otdsticket = "";
     let apiendpoint = "otdsws/v1/authentication/credentials";
+    if (this._apimEnabled) {
+      apiendpoint = "v1/authentication/credentials";
+    }
     try {
       let params = { "user_name": username, "password": password };
       let post_data = this._getJsonRawData(params);
@@ -699,16 +705,15 @@ class CSRestAPI {
   _apimToken = async(clientId, clientSecret) => {
     let error_message = "";
     let bearertoken = "";
-    let apiendpoint = "otdsws/oauth2/token";
-    let urlParts = this._checkUrl(this._apimLoginUrl);
 
     try {
+      let urlParts = this._checkUrl(this._apimLoginUrl);
       let params = { "grant_type": this._apimGrantType, "client_id": this._apimClientId, "client_secret": this._apimClientSecret, "scope": this._apimScope };
       let post_data = this._getUrlEncodedData(params);
       let options = {
           hostname: urlParts['host'],
           port: urlParts['port'],
-          path: urlParts['path'] + apiendpoint,
+          path: urlParts['path'],
           method: 'POST',
           headers: {
             'User-Agent': this._userAgent,
@@ -758,9 +763,17 @@ class CSRestAPI {
       if (this._apimEnabled) {
         req_header['Authorization'] = `Bearer ${this._apimBearerToken}`;
       }
-    } else {
+    } else if(this._loginType === LoginType.OTDS_BEARER) {
       auth_header = 'Authorization';
       auth_ticket = 'Bearer ' + this._ticket;
+    } else if(this._loginType === LoginType.APIM_OTCS_TICKET) {
+      auth_header = 'OTCSTicket';
+      auth_ticket = this._ticket;
+      if (this._apimEnabled) {
+        req_header['Authorization'] = `Bearer ${this._apimBearerToken}`;
+      }
+    } else {
+      throw new Error('LoginType not supported.');
     }
 
     req_header[auth_header] = auth_ticket;
@@ -944,6 +957,9 @@ class CSRestAPI {
     let error_message = "";
     let retval = {};
     let apiendpoint = "api/v1/ping";
+    if (this._apimEnabled) {
+      apiendpoint = "v1/ping";
+    }
     try {
       let reqHeaders = {
             'User-Agent': this._userAgent
@@ -998,6 +1014,9 @@ class CSRestAPI {
 
     let retval = { 'properties': {}, 'categories': [], 'permissions': { 'owner': {}, 'group': {}, 'public': {}, 'custom': [] }, 'classifications': []};
     let apiendpoint = `api/v2/nodes/${nodeId}`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -1133,6 +1152,9 @@ class CSRestAPI {
 
     let retval = -1;
     let apiendpoint = `api/v2/nodes`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -1222,6 +1244,9 @@ class CSRestAPI {
 
     let retval = -1;
     let apiendpoint = `api/v2/nodes/${nodeId}`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -1390,6 +1415,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/nodes/${nodeId}`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
       let req_headers = {
@@ -1458,6 +1486,9 @@ class CSRestAPI {
 
     let retval = { 'message': 'ok', 'location': ''};
     let apiendpoint = `api/v2/nodes/${nodeId}`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}`;
+    }
     if (nodeVersion) {
       apiendpoint += `/versions/${nodeVersion}`;
     }
@@ -1527,6 +1558,9 @@ class CSRestAPI {
 
     let retval = { 'message': 'ok', 'file_size': 0, 'base64': ''};
     let apiendpoint = `api/v2/nodes/${nodeId}`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}`;
+    }
     if (nodeVersion) {
       apiendpoint += `/versions/${nodeVersion}`;
     }
@@ -1618,6 +1652,9 @@ class CSRestAPI {
 
     let retval = -1;
     let apiendpoint = `api/v2/nodes`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes`;
+    }
     try {
       let filePath = path.join(localFolder, localFileName);
       let contentStream = fs.createReadStream(filePath);
@@ -1707,6 +1744,9 @@ class CSRestAPI {
 
     let retval = -1;
     let apiendpoint = `api/v2/nodes`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes`;
+    }
     try {
       let contentStream = Readable.from(contentBuffer);
       let contentLength = contentBuffer.length;
@@ -1794,6 +1834,9 @@ class CSRestAPI {
 
     let retval = -1;
     let apiendpoint = `api/v2/nodes/${nodeId}/categories`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}/categories`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -1864,6 +1907,9 @@ class CSRestAPI {
 
     let retval = -1;
     let apiendpoint = `api/v2/nodes/${nodeId}/categories/${categoryId}`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}/categories/${categoryId}`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
       let params = { 'body': JSON.stringify(category) };
@@ -1932,6 +1978,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/nodes/${nodeId}/categories/${categoryId}`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}/categories/${categoryId}`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
       let req_headers = {
@@ -1998,6 +2047,9 @@ class CSRestAPI {
 
     let retval = [];
     let apiendpoint = `api/v1/nodes/${nodeId}/classifications`;
+    if (this._apimEnabled) {
+      apiendpoint = `v1/nodes/${nodeId}/classifications`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -2086,6 +2138,9 @@ class CSRestAPI {
 
     let retval = -1;
     let apiendpoint = `api/v1/nodes/${nodeId}/classifications`;
+    if (this._apimEnabled) {
+      apiendpoint = `v1/nodes/${nodeId}/classifications`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -2151,6 +2206,9 @@ class CSRestAPI {
 
     let retval = { };
     let apiendpoint = `api/v2/nodes/list`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/list`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -2239,6 +2297,9 @@ class CSRestAPI {
 
     let retval = { 'results': [], 'page_total': 0 };
     let apiendpoint = `api/v2/nodes/${nodeId}/nodes`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}/nodes`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -2395,6 +2456,9 @@ class CSRestAPI {
 
     let retval = [];
     let apiendpoint = `api/v2/nodes/${nodeId}/nodes`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}/nodes`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -2479,6 +2543,9 @@ class CSRestAPI {
 
     let retval = { 'properties': {}, 'forms': []};
     let apiendpoint = `api/v2/nodes/${nodeId}`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -2567,6 +2634,9 @@ class CSRestAPI {
 
     let retval = [];
     let apiendpoint = `api/v1/forms/nodes/properties/specific`;
+    if (this._apimEnabled) {
+      apiendpoint = `v1/forms/nodes/properties/specific`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -2706,6 +2776,9 @@ class CSRestAPI {
 
     let retval = [];
     let apiendpoint = `api/v2/volumes`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/volumes`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -2866,6 +2939,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v1/members/${groupId}`;
+    if (this._apimEnabled) {
+      apiendpoint = `v1/members/${groupId}`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -2939,6 +3015,9 @@ class CSRestAPI {
 
     let retval = { 'results': [], 'page_total': 0 };
     let apiendpoint = `api/v2/search`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/search`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -3078,6 +3157,9 @@ class CSRestAPI {
 
     let retval = [];
     let apiendpoint = `api/v2/smartdocumenttypes`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -3147,6 +3229,9 @@ class CSRestAPI {
 
     let retval = [];
     let apiendpoint = `api/v2/smartdocumenttypes/smartdocumenttypedetails`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/smartdocumenttypedetails`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -3216,6 +3301,9 @@ class CSRestAPI {
 
     let retval = [];
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -3287,6 +3375,9 @@ class CSRestAPI {
 
     let retval = -1;
     let apiendpoint = `api/v1/nodes`;
+    if (this._apimEnabled) {
+      apiendpoint = `v1/nodes`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -3359,6 +3450,9 @@ class CSRestAPI {
 
     let retval = { };
     let apiendpoint = `api/v2/smartdocumenttypes/rules`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -3431,6 +3525,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/context`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/context`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -3503,6 +3600,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/makemandatory`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/makemandatory`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -3573,6 +3673,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/makemandatory`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/makemandatory`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
       let req_headers = {
@@ -3643,6 +3746,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/completenesscheck`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/completenesscheck`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -3713,6 +3819,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/completenesscheck`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/completenesscheck`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
       let req_headers = {
@@ -3781,6 +3890,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/createdocument`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/createdocument`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -3851,6 +3963,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/createdocument`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/createdocument`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
       let req_headers = {
@@ -3918,6 +4033,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/uploadcontrol`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/uploadcontrol`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -3999,6 +4117,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/uploadcontrol`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/uploadcontrol`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
       let req_headers = {
@@ -4068,6 +4189,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/uploadwithapproval`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/uploadwithapproval`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -4164,6 +4288,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/uploadwithapproval`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/uploadwithapproval`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
       let req_headers = {
@@ -4231,6 +4358,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/reminder`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/reminder`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -4307,6 +4437,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/reminder`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/reminder`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
       let req_headers = {
@@ -4376,6 +4509,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/reviewoption`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/reviewoption`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -4457,6 +4593,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/reviewoption`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/reviewoption`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
       let req_headers = {
@@ -4524,6 +4663,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/deletecontrol`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/deletecontrol`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -4605,6 +4747,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/deletecontrol`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/deletecontrol`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
       let req_headers = {
@@ -4674,6 +4819,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/deletewithapproval`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/deletewithapproval`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -4770,6 +4918,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/deletewithapproval`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/deletewithapproval`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
       let req_headers = {
@@ -4838,6 +4989,9 @@ class CSRestAPI {
 
     let retval = { 'results': [], 'page_total': 0 };
     let apiendpoint = `api/v2/businessworkspaces`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/businessworkspaces`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -4918,6 +5072,9 @@ class CSRestAPI {
 
     let retval = [];
     let apiendpoint = `api/v2/businessworkspaces/${bwsId}/doctypes`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/businessworkspaces/${bwsId}/doctypes`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -4995,6 +5152,9 @@ class CSRestAPI {
 
     let retval = [];
     let apiendpoint = `api/v1/forms/nodes/categories/create`;
+    if (this._apimEnabled) {
+      apiendpoint = `v1/forms/nodes/categories/create`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -5071,6 +5231,9 @@ class CSRestAPI {
 
     let retval = -1;
     let apiendpoint = `api/v2/businessobjects/${logicalSystem}/${boType}/${boId}/hrdocuments`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/businessobjects/${logicalSystem}/${boType}/${boId}/hrdocuments`;
+    }
     try {
       let filePath = path.join(localFolder, localFileName);
       let contentStream = fs.createReadStream(filePath);
@@ -5155,6 +5318,9 @@ class CSRestAPI {
 
     let retval = -1;
     let apiendpoint = `api/v2/businessobjects/${logicalSystem}/${boType}/${boId}/hrdocuments`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/businessobjects/${logicalSystem}/${boType}/${boId}/hrdocuments`;
+    }
     try {
       let contentStream = Readable.from(contentBuffer);
       let contentLength = contentBuffer.length;
@@ -5238,6 +5404,9 @@ class CSRestAPI {
 
     let retval = -1;
     let apiendpoint = `api/v2/businessworkspace/preview`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/businessworkspace/preview`;
+    }
     try {
       let filePath = path.join(localFolder, localFileName);
       let contentStream = fs.createReadStream(filePath);
@@ -5284,6 +5453,9 @@ class CSRestAPI {
 
         if (retval > 0) {
           apiendpoint = `api/v2/businessworkspace/${bwsId}/postupload`;
+          if (this._apimEnabled) {
+            apiendpoint = `v2/businessworkspace/${bwsId}/postupload`;
+          }
 
           params = {'docNodeId': retval, 'classification_id': classificationId, 'document_name': remoteFileName };
 
@@ -5395,6 +5567,9 @@ class CSRestAPI {
 
     let retval = -1;
     let apiendpoint = `api/v2/businessworkspace/preview`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/businessworkspace/preview`;
+    }
     try {
       let contentStream = Readable.from(contentBuffer);
       let contentLength = contentBuffer.length;
@@ -5440,6 +5615,9 @@ class CSRestAPI {
 
         if (retval > 0) {
           apiendpoint = `api/v2/businessworkspace/${bwsId}/postupload`;
+          if (this._apimEnabled) {
+            apiendpoint = `v2/businessworkspace/${bwsId}/postupload`;
+          }
 
           params = {'docNodeId': retval, 'classification_id': classificationId, 'document_name': remoteFileName };
 
@@ -5564,6 +5742,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/nodes/${nodeId}/permissions/owner`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}/permissions/owner`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -5632,6 +5813,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/nodes/${nodeId}/permissions/owner`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}/permissions/owner`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
       let req_headers = {
@@ -5715,6 +5899,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/nodes/${nodeId}/permissions/group`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}/permissions/group`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -5783,6 +5970,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/nodes/${nodeId}/permissions/group`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}/permissions/group`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
       let req_headers = {
@@ -5866,6 +6056,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/nodes/${nodeId}/permissions/public`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}/permissions/public`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -5934,6 +6127,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/nodes/${nodeId}/permissions/public`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}/permissions/public`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
       let req_headers = {
@@ -6017,6 +6213,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/nodes/${nodeId}/permissions/custom/bulk`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}/permissions/custom/bulk`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -6103,6 +6302,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/nodes/${nodeId}/permissions/custom/${rightId}`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}/permissions/custom/${rightId}`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -6172,6 +6374,9 @@ class CSRestAPI {
 
     let retval = {};
     let apiendpoint = `api/v2/nodes/${nodeId}/permissions/custom/${rightId}`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/nodes/${nodeId}/permissions/custom/${rightId}`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
       let req_headers = {
@@ -6238,6 +6443,9 @@ class CSRestAPI {
 
     let retval = "";
     let apiendpoint = `api/v1/webreports/${nickname}`;
+    if (this._apimEnabled) {
+      apiendpoint = `v1/webreports/${nickname}`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -6307,6 +6515,9 @@ class CSRestAPI {
 
     let retval = "";
     let apiendpoint = `api/v1/nodes/${nodeId}/output`;
+    if (this._apimEnabled) {
+      apiendpoint = `v1/nodes/${nodeId}/output`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -6376,6 +6587,9 @@ class CSRestAPI {
 
     let retval = [];
     let apiendpoint = `api/v2/docworkflows`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/docworkflows`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -6446,6 +6660,9 @@ class CSRestAPI {
 
     let retval = { };
     let apiendpoint = `api/v2/draftprocesses`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/draftprocesses`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -6517,6 +6734,9 @@ class CSRestAPI {
 
     let retval = { };
     let apiendpoint = `api/v1/forms/draftprocesses/update`;
+    if (this._apimEnabled) {
+      apiendpoint = `v1/forms/draftprocesses/update`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -6583,6 +6803,9 @@ class CSRestAPI {
 
     let retval = { };
     let apiendpoint = `api/v2/draftprocesses/${draftId}`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/draftprocesses/${draftId}`;
+    }
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
