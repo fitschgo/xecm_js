@@ -7,7 +7,8 @@ const { Readable, Writable } = require('stream');
 const LoginType = {
   OTCS_TICKET: 'OTCS_TICKET',
   OTDS_TICKET: 'OTDS_TICKET',
-  OTDS_BEARER: 'OTDS_BEARER'
+  OTDS_BEARER: 'OTDS_BEARER',
+  APIM_OTCS_TICKET: 'APIM_OTCS_TICKET'
 };
 
 const LogType = {
@@ -27,6 +28,13 @@ class CSRestAPI {
   _ticket = '';
   _usr = '';
   _pwd = '';
+  _apimEnabled = false;
+  _apimLoginUrl = '';
+  _apimGrantType = '';
+  _apimClientId = '';
+  _apimClientSecret = '';
+  _apimScope = '';
+  _apimBearerToken = '';
   _verifySSL = true;
   _loginType;
   _volumesHash = {};
@@ -35,14 +43,19 @@ class CSRestAPI {
   /**
    * Constructor
    * 
-   * @param {LoginType} loginType 
-   * @param {string} loginUrl 
-   * @param {string} userOrClientId 
-   * @param {string} pwOrClientSecret 
-   * @param {boolean} verifySSL 
-   * @param {LoginType} logger 
+   * @param {LoginType} loginType The type of login OTCSTicket, OTDSTicket or OTDSBearerToken
+   * @param {string} loginUrl The base URL of the OTCS or OTDS Server.
+   * @param {string} userOrClientId The username of the user or client ID of the oAuth2 client (depending on the login_type).
+   * @param {string} pwOrClientSecret The password of the user or client secret of the oAuth2 client (depending on the login_type).
+   * @param {boolean} verifySSL Should the SSL Certificate be verified
+   * @param {LoginType} logger The logging object to use for all log messages.
+   * @param {string} apimLoginUrl The Azure Login URL i.e. https://login.microsoftonline.com/<uid>/v2.0/token
+   * @param {string} apimGrantType The grant_type used - i.e. client_credentials.
+   * @param {string} apimClientId The client_id - corresponds to a uid
+   * @param {string} apimClientSecret The client_secret
+   * @param {string} apimScope The scope - i.e. api://<uid>/.default
    */
-  constructor(loginType, loginUrl, userOrClientId, pwOrClientSecret, verifySSL, logger) {
+  constructor(loginType, loginUrl, userOrClientId, pwOrClientSecret, verifySSL, logger, apimLoginUrl, apimGrantType, apimClientId, apimClientSecret, apimScope) {
     try {
         this._logger = logger || null;
         this._verifySSL = verifySSL;
@@ -50,6 +63,21 @@ class CSRestAPI {
         this._baseUrlDict = this._checkUrl(loginUrl);
         this._usr = userOrClientId;
         this._pwd = pwOrClientSecret;
+        if (apimLoginUrl && apimGrantType && apimClientId && apimClientSecret && apimScope) {
+          this._apimEnabled = true;
+          this._apimLoginUrl = apimLoginUrl;
+          this._apimGrantType = apimGrantType;
+          this._apimClientId = apimClientId;
+          this._apimClientSecret = apimClientSecret;
+          this._apimScope = apimScope;
+        } else {
+          this._apimEnabled = false;
+          this._apimLoginUrl = '';
+          this._apimGrantType = '';
+          this._apimClientId = '';
+          this._apimClientSecret = '';
+          this._apimScope = '';
+        }
     } catch (err) {
         const errorMessage = `XECMLogin Error during init: ${err.message}`;
         console.error(errorMessage);
@@ -453,29 +481,51 @@ class CSRestAPI {
   doLogin = async() => {
     try {
       if (this._loginType === LoginType.OTCS_TICKET) {
-          if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
-            console.info('Create OTCSTicket with username and password.');
-          }
-          this._ticket = await this._otcsLogin(this._usr, this._pwd);
-          if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
-            console.info('OTCSTicket created.');
-          }
+        if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
+          console.info('Create OTCSTicket with username and password.');
+        }
+        this._ticket = await this._otcsLogin(this._usr, this._pwd);
+        if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
+          console.info('OTCSTicket created.');
+        }
       } else if (this._loginType === LoginType.OTDS_TICKET) {
+        if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
+          console.info('Create OTDSTicket with username and password.');
+        }
+        this._ticket = await this._otdsLogin(this._usr, this._pwd);
+        if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
+          console.info('OTDSTicket created.');
+        }
+      } else if (this._loginType === LoginType.OTDS_BEARER) {
+        if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
+          console.info('Create Bearer Token in OTDS with client_id and client_secret.');
+        }
+        this._ticket = await this._otdsToken(this._usr, this._pwd);
+        if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
+          console.info('Bearer Token created.');
+        }
+      } else if (this._loginType === LoginType.APIM_OTCS_TICKET) {
+        if(this._apimEnabled) {
           if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
-            console.info('Create OTDSTicket with username and password.');
+            console.info('Create Azure APIM Token clientId and clientSecret.');
           }
-          this._ticket = await this._otdsLogin(this._usr, this._pwd);
+          this._ticket = await this._apimToken(this._apimClientId, this._apimClientSecret);
           if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
-            console.info('OTDSTicket created.');
+            console.info('APIM Bearer Token created.');
           }
+        } else {
+          throw new Error('Please provide all apim* parameters');
+        }
+
+        if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
+          console.info('Create OTCSTicket with username and password.');
+        }
+        this._ticket = await this._otcsLogin(this._usr, this._pwd);
+        if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
+          console.info('OTCSTicket created.');
+        }
       } else {
-          if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
-            console.info('Create Bearer Token in OTDS with client_id and client_secret.');
-          }
-          this._ticket = await this._otdsToken(this._usr, this._pwd);
-          if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
-            console.info('Bearer Token created.');
-          }
+        throw(new Error('LoginType not supported.'));
       }
 
       console.info(`XECMLogin successful: ${this._ticket}`);
@@ -501,16 +551,20 @@ class CSRestAPI {
     try {
       let params = { "username": username, "password": password };
       let post_data = this._getUrlEncodedData(params);
+      let reqHeaders = {
+            'User-Agent': this._userAgent,
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Content-Length': post_data.length
+      };
+      if(this._apimEnabled) {
+        reqHeaders['Authorization'] = `Bearer ${this._apimBearerToken}`;
+      }
       let options = {
           hostname: this._baseUrlDict['host'],
           port: this._baseUrlDict['port'],
           path: this._baseUrlDict['path'] + apiendpoint,
           method: 'POST',
-          headers: {
-            'User-Agent': this._userAgent,
-            'Content-Type': 'application/x-www-form-urlencoded',
-            'Content-Length': post_data.length
-          }
+          headers: reqHeaders
       };
 
       let res = "";
@@ -549,16 +603,20 @@ class CSRestAPI {
     try {
       let params = { "user_name": username, "password": password };
       let post_data = this._getJsonRawData(params);
+      let reqHeaders = {
+            'User-Agent': this._userAgent,
+            'Content-Type': 'application/json;charset=utf-8',
+            'Content-Length': post_data.length
+      };
+      if(this._apimEnabled) {
+        reqHeaders['Authorization'] = `Bearer ${this._apimBearerToken}`;
+      }
       let options = {
           hostname: this._baseUrlDict['host'],
           port: this._baseUrlDict['port'],
           path: this._baseUrlDict['path'] + apiendpoint,
           method: 'POST',
-          headers: {
-            'User-Agent': this._userAgent,
-            'Content-Type': 'application/json;charset=utf-8',
-            'Content-Length': post_data.length
-          }
+          headers: reqHeaders
       };
 
       let res = "";
@@ -596,13 +654,63 @@ class CSRestAPI {
     try {
       let params = { "grant_type": "client_credentials", "requested_token_type": "urn:ietf:params:oauth:token-type:access_token" };
       let post_data = this._getUrlEncodedData(params);
+      let reqHeaders = {
+            'Authorization': 'Basic ' + Buffer.from(clientId + ':' + clientSecret, "utf-8").toString('base64'),
+            'User-Agent': this._userAgent,
+            'Content-Type': 'application/x-www-form-urlencoded',
+            'Content-Length': post_data.length
+      };
       let options = {
           hostname: this._baseUrlDict['host'],
           port: this._baseUrlDict['port'],
           path: this._baseUrlDict['path'] + apiendpoint,
           method: 'POST',
+          headers: reqHeaders
+      };
+
+      let res = "";
+      if (this._baseUrlDict['protocol'] === "https") {
+        res = await this.doCallHttps(post_data, options);
+      } else {
+        res = await this.doCallHttp(post_data, options);
+      }
+
+      if (res['statusCode'] === 200) {
+        const resObj = JSON.parse(res['body'].toString("utf8"));
+        bearertoken = resObj['access_token'];
+      } else {
+        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+      }
+    } catch(innerErr) {
+      error_message = `Login Error on ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
+      console.error(error_message);
+      throw new Error(error_message);
+    }
+    return bearertoken;
+  }
+
+  /**
+   * Get Bearer Token from Azure APIM
+   * 
+   * @param {string} clientId client id of the APIM oAuth2 client
+   * @param {string} clientSecret client secret of the APIM oAuth2 client
+   * @returns {string} Bearer Token
+   */
+  _apimToken = async(clientId, clientSecret) => {
+    let error_message = "";
+    let bearertoken = "";
+    let apiendpoint = "otdsws/oauth2/token";
+    let urlParts = this._checkUrl(this._apimLoginUrl);
+
+    try {
+      let params = { "grant_type": this._apimGrantType, "client_id": this._apimClientId, "client_secret": this._apimClientSecret, "scope": this._apimScope };
+      let post_data = this._getUrlEncodedData(params);
+      let options = {
+          hostname: urlParts['host'],
+          port: urlParts['port'],
+          path: urlParts['path'] + apiendpoint,
+          method: 'POST',
           headers: {
-            'Authorization': 'Basic ' + Buffer.from(clientId + ':' + clientSecret, "utf-8").toString('base64'),
             'User-Agent': this._userAgent,
             'Content-Type': 'application/x-www-form-urlencoded',
             'Content-Length': post_data.length
@@ -641,9 +749,15 @@ class CSRestAPI {
     if (this._loginType === LoginType.OTCS_TICKET) {
       auth_header = 'OTCSTicket';
       auth_ticket = this._ticket;
+      if (this._apimEnabled) {
+        req_header['Authorization'] = `Bearer ${this._apimBearerToken}`;
+      }
     } else if(this._loginType === LoginType.OTDS_TICKET) {
       auth_header = 'OTDSTicket';
       auth_ticket = this._ticket;
+      if (this._apimEnabled) {
+        req_header['Authorization'] = `Bearer ${this._apimBearerToken}`;
+      }
     } else {
       auth_header = 'Authorization';
       auth_ticket = 'Bearer ' + this._ticket;
@@ -831,14 +945,19 @@ class CSRestAPI {
     let retval = {};
     let apiendpoint = "api/v1/ping";
     try {
+      let reqHeaders = {
+            'User-Agent': this._userAgent
+      };
+      if (this._apimEnabled) {
+        req_header['Authorization'] = `Bearer ${this._apimBearerToken}`;
+      }
+
       let options = {
           hostname: this._baseUrlDict['host'],
           port: this._baseUrlDict['port'],
           path: this._baseUrlDict['path'] + apiendpoint,
           method: 'GET',
-          headers: {
-            'User-Agent': this._userAgent
-          }
+          headers: reqHeaders
       };
 
       let res = "";
