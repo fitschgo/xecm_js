@@ -1,6 +1,6 @@
 {
   "name": "xecm",
-  "version": "25.3.0",
+  "version": "26.4.0",
   "description": "Simple NodeJS library to call Opentext Extended ECM REST API - without any 3rd party modules.",
   "main": "CSRestAPI.js",
   "scripts": {

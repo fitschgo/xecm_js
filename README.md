@@ -5,6 +5,8 @@ The API documentation is available on [OpenText Developer](https://developer.ope
 A detailed documentation of this package is available [on GitHub](https://github.com/fitschgo/xecm_js).
 Our Homepage is: [xECM SuccessFactors Knowledge](https://www.xecm-successfactors.com/xecm-knowledge.html)
 
+Version 26.4 is tested against Content Server 25.4 and 26.4 - see [What is new in 26.4](#what-is-new-in-264) and [Obsolete REST API endpoints](#obsolete-rest-api-endpoints).
+
 # Quick start
 
 Install "xecm":
@@ -312,6 +314,9 @@ mainProg();
     // {'id': 120603, 'name': '110 Recruiting / Application'}
     let locationId = location['id'];
     let res = await csapi.smartdoctype_rule_context_save(`${cshost}${cspath}`, ruleId, categoryId, locationId, 'update');
+
+    // CS 26.4 and later: add further categories to the document metadata
+    let res = await csapi.smartdoctype_rule_context_save(`${cshost}${cspath}`, ruleId, categoryId, locationId, 'update', [additionalCategoryId]);
     // {
     //   'ok': true, 
     //   'statusCode': 200, 
@@ -333,6 +338,9 @@ mainProg();
 
     // update 'document expiration' tab in rule
     let res = await csapi.smartdoctype_rule_documentexpiration_save(`${cshost}${cspath}`, ruleId, false, 2, 0, 4, 'update');
+
+    // CS 26.4 and later: set the attribute which receives the expiration date - 3 = "Document expiration date" of the default category "Document Type Details"
+    let res = await csapi.smartdoctype_rule_documentexpiration_save(`${cshost}${cspath}`, ruleId, true, 2, 0, 6, 'update', 3);
 
     // delete 'document expiration' tab in rule
     let res = await csapi.smartdoctype_rule_documentexpiration_delete(`${cshost}${cspath}`, ruleId);
@@ -371,10 +379,17 @@ mainProg();
     // update 'reminder' tab in rule
     let res = await csapi.smartdoctype_rule_reminder_save(`${cshost}${cspath}`, 11, true, 'update');
 
+    // CS 26.2 and later: priority (100 = High, 50 = Medium, 0 = Low), active after 2 weeks (unit: 1 = days, 2 = weeks, 3 = months, 4 = years), reminder assignees
+    let res = await csapi.smartdoctype_rule_reminder_save(`${cshost}${cspath}`, ruleId, true, 'update', 100, 2, 2, [2001]);
+
+    // CS 26.2 and later: with escalation 3 days after (1 = prior to, -1 = after) on a business day, not changeable, escalation assignees
+    let res = await csapi.smartdoctype_rule_reminder_save(`${cshost}${cspath}`, ruleId, true, 'update', 50, 1, 1, [2001], true, 3, 1, -1, true, false, [2001]);
+
     // delete 'reminder' tab in rule
     let res = await csapi.smartdoctype_rule_reminder_delete(`${cshost}${cspath}`, ruleId);
 
     // add 'review upload' tab in rule
+    // OBSOLETE - use 'upload approval' instead of the 'review upload' tab
     let res = await csapi.smartdoctype_rule_reviewuploads_save(`${cshost}${cspath}`, 11, true, 'Test Review', [2001], 'add');
 
     // update 'review upload' tab in rule
@@ -400,6 +415,22 @@ mainProg();
 
     // delete 'delete approval' tab in rule
     let res = await csapi.smartdoctype_rule_deletewithapproval_delete(`${cshost}${cspath}`, ruleId);
+
+    // bots without an own function: 'signer' (CS 26.2 and later), 'permissions' and 'renamedocument' (CS 26.4 and later)
+    // get the form with the default values to add the bot - it shows the expected parameters
+    let res = await csapi.smartdoctype_rule_bot_form_get(`${cshost}${cspath}`, ruleId, ['renamedocument'], true);
+    for (const botForm of res) {
+        console.log(`${botForm['bot_key']} - data: ${JSON.stringify(botForm['data'])} - parameters: ${Object.keys(botForm['schema']['properties'])}`);
+    }
+
+    // add 'rename document' tab in rule
+    let res = await csapi.smartdoctype_rule_bot_save(`${cshost}${cspath}`, ruleId, 'renamedocument', {'rename_rule_expression': {'expressionText': '', 'expressionData': [], 'expressionDataKey': ''}}, 'add');
+
+    // get the form of tabs which are already added to the rule
+    let res = await csapi.smartdoctype_rule_bot_form_get(`${cshost}${cspath}`, ruleId, ['renamedocument', 'makemandatory'], false);
+
+    // delete 'rename document' tab in rule
+    let res = await csapi.smartdoctype_rule_bot_delete(`${cshost}${cspath}`, ruleId, 'renamedocument');
 ```
 
 ## Business Workspace Functions
@@ -528,7 +559,7 @@ mainProg();
 ```js
     // GET API Call
     async function mainProg() {
-        let csapi = new xecm.CSRestAPI(xecm.LoginType.OTCS_TICKET, "http://otcs1.phil.local/otcs/cs.exe", "otadmin@otds.admin", "pdfT78#ReDoAkte_", false, xecm.LogType.DEBUG);
+        let csapi = new xecm.CSRestAPI(xecm.LoginType.OTCS_TICKET, "http://otcs1.phil.local/otcs/cs.exe", "myuser", "s#cret", false, xecm.LogType.DEBUG);
         await csapi.doLogin();
 
         let req_headers = {
@@ -560,6 +591,29 @@ mainProg();
     }
     mainProg();
 ```
+
+# What is new in 26.4
+
+- Tested against Content Server 25.4 and 26.4.
+- Smart Document Type rules, CS 26.4: `smartdoctype_rule_context_save()` sends the new required parameter `additional_categories`, `smartdoctype_rule_documentexpiration_save()` the new required parameter `expiration_attrid`.
+- Smart Document Type rules, CS 26.2 and later: `smartdoctype_rule_reminder_save()` supports priority, activation, escalation and assignees.
+- New functions `smartdoctype_rule_bot_form_get()`, `smartdoctype_rule_bot_save()` and `smartdoctype_rule_bot_delete()` for the bots added in CS 26.x: `signer` (26.2), `permissions` and `renamedocument` (26.4).
+- `smartdoctype_rule_detail_get()` works with rules containing the 'Generate document' bot: CS 26.2 and later return an empty response if the Referer header is missing.
+- `businessworkspace_smartdoctypes_get()` returns `category_ids` on CS 26.4.
+- `businessworkspace_search()`: a page number below 1 is sent as 1 - CS 26.4 rejects it otherwise.
+- A request body is sent with a `Content-Length` header: Content Server behind Tomcat rejects a `PUT` without it with status 400.
+- An empty object `{}` is handled like a missing parameter, i.e. `node_create(..., {}, {})` and `node_update(..., {}, {}, {})` work as documented.
+- `ping()` calls the Content Server of the parameter `baseUrlCS`, not the login URL.
+- All new parameters are optional: existing calls keep working.
+
+# Obsolete REST API endpoints
+
+These functions use obsolete REST API endpoints. They are kept for older Content Server versions, emit a `DeprecationWarning` (`process.emitWarning`) and are marked with `@deprecated`.
+
+| Function | REST API endpoint | Status | Use instead |
+|---|---|---|---|
+| `businessworkspace_hr_upload_file_depricated()`, `businessworkspace_hr_upload_bytes_depricated()` | `POST v2/businessobjects/{logicalSystem}/{boType}/{boId}/hrdocuments` | for CS 24.2 and prior; still available in CS 26.4 | `businessworkspace_hr_upload_file()`, `businessworkspace_hr_upload_bytes()` |
+| `smartdoctype_rule_reviewuploads_save()`, `smartdoctype_rule_reviewuploads_delete()` | `PUT` / `DELETE v2/smartdocumenttypes/rules/{ruleId}/bots/reviewoption` | since CS 25.4 the bot can be disabled on the system (it is on a fresh CS 26.4 installation): the call is rejected with 'Review uploads bot is not supported' | `smartdoctype_rule_uploadapproval_save()`, `smartdoctype_rule_uploadapproval_delete()` |
 
 # Disclaimer
 

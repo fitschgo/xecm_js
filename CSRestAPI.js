@@ -93,6 +93,9 @@ class CSRestAPI {
    * @returns {object} with structure { 'statusCode': 200, 'body': 'result string' }
    */
   doCallHttps = (postData, options) => {
+    // a body without Content-Length is sent chunked - Content Server behind Tomcat rejects such a PUT with status 400
+    this._setContentLength(postData, options);
+
     // switch off SSL certificate check
     if (!this._verifySSL) {
       options['rejectUnauthorized'] = false;
@@ -159,6 +162,9 @@ class CSRestAPI {
    * @returns {object} with structure { 'statusCode': 200, 'body': 'result string' }
    */
   doCallHttp = (postData, options) => {
+    // a body without Content-Length is sent chunked - Content Server behind Tomcat rejects such a PUT with status 400
+    this._setContentLength(postData, options);
+
     return new Promise((resolve, reject) => {
       const req = http.request(options, (res) => {
         //let body = "";
@@ -781,6 +787,59 @@ class CSRestAPI {
   }
 
   /**
+   * Check if an object has at least one entry - an empty object {} is handled like a missing parameter
+   *
+   * @param {object} obj the object to be checked
+   * @returns {boolean} true if the object has entries
+   */
+  _hasEntries(obj) {
+    return !!obj && typeof obj === 'object' && Object.keys(obj).length > 0;
+  }
+
+  /**
+   * Set the Content-Length header for a request body if it is missing
+   *
+   * @param {string|Buffer} postData the request body
+   * @param {object} options object containing the request information
+   */
+  _setContentLength(postData, options) {
+    if (postData && (typeof postData === 'string' || Buffer.isBuffer(postData)) && options && options['headers']) {
+      if (!Object.keys(options['headers']).some(header => header.toLowerCase() === 'content-length')) {
+        options['headers']['Content-Length'] = Buffer.byteLength(postData);
+      }
+    }
+  }
+
+  /**
+   * Flag the usage of a function whose REST API endpoint is obsolete. The function is kept for older Content Server versions.
+   *
+   * @param {string} functionName The name of the called function.
+   * @param {string} hint What to use instead.
+   */
+  _obsolete(functionName, hint) {
+    const message = `${functionName}() uses an obsolete REST API endpoint. ${hint}`;
+    if (typeof process !== 'undefined' && typeof process.emitWarning === 'function') {
+      process.emitWarning(message, 'DeprecationWarning');
+    } else {
+      console.warn(message);
+    }
+  }
+
+  /**
+   * Build the Referer header for a call. CS 26.2 and later read it to build the form of the Smart Document Type bot 'createdocument'.
+   *
+   * @param {object} baseUrl URL parts from _checkUrl(): { protocol, host, port, path }
+   * @returns {string} the Referer. I.e. http://content-server/otcs/cs.exe/app
+   */
+  _refererUrl(baseUrl) {
+    let port = '';
+    if (!((baseUrl['protocol'] === 'http' && baseUrl['port'] === 80) || (baseUrl['protocol'] === 'https' && baseUrl['port'] === 443))) {
+      port = `:${baseUrl['port']}`;
+    }
+    return `${baseUrl['protocol']}://${baseUrl['host']}${port}${baseUrl['path']}app`;
+  }
+
+  /**
    * Check URL to ensure it ends with "/" and return an URL object
    *
    * @param {string} url URL to be checked
@@ -961,23 +1020,24 @@ class CSRestAPI {
       apiendpoint = "v1/ping";
     }
     try {
+      let baseUrl = this._checkUrl(baseUrlCS);
       let reqHeaders = {
             'User-Agent': this._userAgent
       };
       if (this._apimEnabled) {
-        req_header['Authorization'] = `Bearer ${this._apimBearerToken}`;
+        reqHeaders['Authorization'] = `Bearer ${this._apimBearerToken}`;
       }
 
       let options = {
-          hostname: this._baseUrlDict['host'],
-          port: this._baseUrlDict['port'],
-          path: this._baseUrlDict['path'] + apiendpoint,
+          hostname: baseUrl['host'],
+          port: baseUrl['port'],
+          path: baseUrl['path'] + apiendpoint,
           method: 'GET',
           headers: reqHeaders
       };
 
       let res = "";
-      if (this._baseUrlDict['protocol'] === "https") {
+      if (baseUrl['protocol'] === "https") {
         res = await this.doCallHttps(null, options);
       } else {
         res = await this.doCallHttp(null, options);
@@ -1163,10 +1223,10 @@ class CSRestAPI {
       if (nodeDescription) {
         data['description'] = nodeDescription;
       }
-      if (multiNames) {
+      if (this._hasEntries(multiNames)) {
         data['name_multilingual'] = multiNames;
       }
-      if (multiDescriptions) {
+      if (this._hasEntries(multiDescriptions)) {
         data['description_multilingual'] = multiDescriptions;
       }
 
@@ -1264,15 +1324,15 @@ class CSRestAPI {
         data['description'] = newDescription;
       }
 
-      if (newMultiNames) {
+      if (this._hasEntries(newMultiNames)) {
         data['name_multilingual'] = newMultiNames;
       }
 
-      if (newMultiDescriptions) {
+      if (this._hasEntries(newMultiDescriptions)) {
         data['description_multilingual'] = newMultiDescriptions;
       }
 
-      if (newCategoriesWhenMoved) {
+      if (this._hasEntries(newCategoriesWhenMoved)) {
         if (!newParentId || newParentId <= 0) {
           throw new Error(`Error in node_update(): provide a new parent_id (${newParentId}) when applying categories.`);
         }
@@ -1663,7 +1723,7 @@ class CSRestAPI {
       let baseUrl = this._checkUrl(baseUrlCS);
 
       let data = {'type': 144, 'parent_id': parentId, 'name': remoteFileName};
-      if (categories) {
+      if (this._hasEntries(categories)) {
         data['roles'] = { 'categories': categories };
       }
 
@@ -1754,7 +1814,7 @@ class CSRestAPI {
       let baseUrl = this._checkUrl(baseUrlCS);
 
       let data = {'type': 144, 'parent_id': parentId, 'name': remoteFileName};
-      if (categories) {
+      if (this._hasEntries(categories)) {
         data['roles'] = { 'categories': categories };
       }
 
@@ -3316,6 +3376,8 @@ class CSRestAPI {
       };
 
       req_headers = this._addAuthHeader(req_headers);
+      // CS 26.2 and later read the Referer header to build the form of the bot 'createdocument' - without it the response is empty
+      req_headers['Referer'] = this._refererUrl(baseUrl);
 
       let options = {
           hostname: baseUrl['host'],
@@ -3333,10 +3395,13 @@ class CSRestAPI {
       }
 
       if (res['statusCode'] === 200) {
-        const jres = JSON.parse(res['body'].toString("utf8"));
+        const body = res['body'].toString("utf8");
+        if (body) {
+          const jres = JSON.parse(body);
 
-        if (jres && jres.hasOwnProperty('results') && jres['results'].hasOwnProperty('forms')) {
-          retval = jres['results']['forms'];
+          if (jres && jres.hasOwnProperty('results') && jres['results'].hasOwnProperty('forms')) {
+            retval = jres['results']['forms'];
+          }
         }
       } else if(res['statusCode'] === 401) {
         throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
@@ -3516,9 +3581,11 @@ class CSRestAPI {
    * @param {number} ruleId The Rule ID to update.
    * @param {number} basedOnCategoryId The Category ID for the document metadata. I.e. default category can be found under: Content Server Categories:Document Types:Document Type Details
    * @param {number} locationId The Target Location ID in the workspace template.
+   * @param {string} botAction (optional) The action: use 'add' to create the tab or 'update' to update the values. Default is 'update' - the tab is created together with the rule.
+   * @param {Array} additionalCategoryIds (optional) Further Category IDs for the document metadata. Used by CS 26.4 and later - older versions ignore it.
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200, 'updatedAttributeIds': [2], 'updatedAttributeNames': ['Date of Origin']}
    */
-  smartdoctype_rule_context_save = async(baseUrlCS, ruleId, basedOnCategoryId, locationId) => {
+  smartdoctype_rule_context_save = async(baseUrlCS, ruleId, basedOnCategoryId, locationId, botAction = 'update', additionalCategoryIds = []) => {
     if (this._logger === LogType.DEBUG) {
       console.debug(`smartdoctype_rule_context_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, basedOnCategoryId=${basedOnCategoryId}, locationId=${locationId}`);
     }
@@ -3531,7 +3598,9 @@ class CSRestAPI {
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
-      let data = {'location': locationId, 'based_on_category': `${basedOnCategoryId}`, 'rule_expression': {'expressionText': '', 'expressionData': [], 'expressionDataKey': ''}, 'mimetype': [''], 'bot_action': 'update'};
+      // 'additional_categories' is a required parameter in CS 26.4 and later
+      let additionalCategories = (additionalCategoryIds && additionalCategoryIds.length > 0) ? additionalCategoryIds.map(catId => `${catId}`) : [''];
+      let data = {'location': locationId, 'based_on_category': `${basedOnCategoryId}`, 'additional_categories': additionalCategories, 'rule_expression': {'expressionText': '', 'expressionData': [], 'expressionDataKey': ''}, 'mimetype': [''], 'bot_action': botAction};
 
       let params = { 'body': JSON.stringify(data) };
       let post_data = this._getUrlEncodedData(params);
@@ -3737,9 +3806,10 @@ class CSRestAPI {
    * @param {number} numYears Number of years validity.
    * @param {number} numMonths Number of months validity.
    * @param {string} botAction The action: use 'add' to create the tab or 'update' to update the values.
+   * @param {number} expirationAttribute (optional) Attribute Number which receives the calculated expiration date. I.e. 3 for "Document expiration date" if default Category "Document Type Details" is used. Used by CS 26.4 and later - older versions ignore it.
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200, 'updatedAttributeIds': [2], 'updatedAttributeNames': ['Date of Origin']}
    */
-  smartdoctype_rule_documentexpiration_save = async(baseUrlCS, ruleId, validityRequired, basedOnAttribute, numYears, numMonths, botAction) => {
+  smartdoctype_rule_documentexpiration_save = async(baseUrlCS, ruleId, validityRequired, basedOnAttribute, numYears, numMonths, botAction, expirationAttribute = 0) => {
     if (this._logger === LogType.DEBUG) {
       console.debug(`smartdoctype_rule_documentexpiration_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, validityRequired=${validityRequired}, basedOnAttribute=${basedOnAttribute}, numYears=${numYears}, numMonths=${numMonths}, botAction=${botAction}`);
     }
@@ -3752,7 +3822,8 @@ class CSRestAPI {
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
-      let data = {'validity_required': validityRequired, 'based_on_attribute': `${basedOnAttribute}`, 'validity_years': numYears, 'validity_months': `${numMonths}`, 'bot_action': botAction};
+      // 'expiration_attrid' is a required parameter in CS 26.4 and later
+      let data = {'validity_required': validityRequired, 'based_on_attribute': `${basedOnAttribute}`, 'expiration_attrid': expirationAttribute ? `${expirationAttribute}` : '', 'validity_years': numYears, 'validity_months': `${numMonths}`, 'bot_action': botAction};
 
       let params = { 'body': JSON.stringify(data) };
       let post_data = this._getUrlEncodedData(params);
@@ -4343,15 +4414,26 @@ class CSRestAPI {
   }
 
   /**
-   * Add/update the Riminder tab for a Smart Document Type Rule
+   * Add/update the Reminder tab for a Smart Document Type Rule
    * 
    * @param {string} baseUrlCS The URL to be called. I.e. http://content-server/otcs/cs.exe
    * @param {number} ruleId The Rule ID to update.
    * @param {boolean} isReminder The reminder flag to be set.
    * @param {string} botAction The action: use 'add' to create the tab or 'update' to update the values.
+   * @param {number} priority (optional) The priority of the reminder: 100 = High, 50 = Medium (default), 0 = Low. Used by CS 26.2 and later - as all following parameters. Older versions ignore them.
+   * @param {number} activation (optional) The number of units after which the reminder gets active. Default is 0.
+   * @param {number} activationUnit (optional) The unit of the activation: 1 = Day(s) (default), 2 = Week(s), 3 = Month(s), 4 = Year(s).
+   * @param {Array} assignees (optional) The IDs of the users/groups/roles (of the workspace template) which get the reminder. I.e. [2001]
+   * @param {boolean} escalationEnabled (optional) Enable the escalation. Default is false.
+   * @param {number} escalation (optional) The number of units for the escalation. Default is 0.
+   * @param {number} escalationUnit (optional) The unit of the escalation: 1 = Day(s) (default), 2 = Week(s), 3 = Month(s), 4 = Year(s).
+   * @param {number} escalationWhen (optional) 1 = prior to (default), -1 = after.
+   * @param {boolean} escalationBusinessDay (optional) The escalation date must be a business day. Default is false.
+   * @param {boolean} escalationChangeable (optional) The escalation is changeable. Default is false.
+   * @param {Array} escalationAssignees (optional) The IDs of the users/groups/roles (of the workspace template) which get the escalation. I.e. [2001]
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
-  smartdoctype_rule_reminder_save = async(baseUrlCS, ruleId, isReminder, botAction) => {
+  smartdoctype_rule_reminder_save = async(baseUrlCS, ruleId, isReminder, botAction, priority = 50, activation = 0, activationUnit = 1, assignees = [], escalationEnabled = false, escalation = 0, escalationUnit = 1, escalationWhen = 1, escalationBusinessDay = false, escalationChangeable = false, escalationAssignees = []) => {
     if (this._logger === LogType.DEBUG) {
       console.debug(`smartdoctype_rule_reminder_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, isReminder=${isReminder}, botAction=${botAction}`);
     }
@@ -4364,7 +4446,22 @@ class CSRestAPI {
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
-      let data = {'rstype': isReminder, 'bot_action': botAction};
+      let reminderAssignees = assignees || [];
+      let reminderEscAssignees = escalationAssignees || [];
+      let allMembers = reminderAssignees.concat(reminderEscAssignees.filter(member => !reminderAssignees.includes(member)));
+      let membersData = [];
+
+      for (let i=0; i<allMembers.length; i++) {
+        let grp = allMembers[i];
+        let grpDetails = await this.member_get(baseUrlCS, grp);
+        let memb = Object.assign({}, grpDetails);  // copy object
+        memb['data'] = {};
+        memb['data']['properties'] = Object.assign({}, grpDetails); // copy object
+        membersData.push(memb)
+      }
+
+      // CS 25.4 and prior only read 'rstype' - CS 26.2 and later require the further parameters
+      let data = {'rstype': isReminder, 'priority': `${priority}`, 'activation': `${activation}`, 'activation_unit': `${activationUnit}`, 'escalation_enabled': escalationEnabled, 'escalation': `${escalation}`, 'escalation_unit': `${escalationUnit}`, 'escalation_when': `${escalationWhen}`, 'escalation_business_day': escalationBusinessDay, 'escalation_changeable': escalationChangeable, 'member_assignee': reminderAssignees, 'member_esc_assignee': reminderEscAssignees, 'membersData': membersData, 'bot_action': botAction};
 
       let params = { 'body': JSON.stringify(data) };
       let post_data = this._getUrlEncodedData(params);
@@ -4494,6 +4591,10 @@ class CSRestAPI {
   /**
    * Add/update the Review Upload tab for a Smart Document Type Rule
    * 
+   * @deprecated OBSOLETE: the 'Review uploads' bot is replaced by 'Upload with approval' - use smartdoctype_rule_uploadapproval_save() instead.
+   * Since CS 25.4 the bot can be disabled on the system (it is on a fresh CS 26.4 installation); the call is then rejected with 'Review uploads bot is not supported'.
+   * The function is kept for older Content Server versions.
+   * 
    * @param {string} baseUrlCS The URL to be called. I.e. http://content-server/otcs/cs.exe
    * @param {number} ruleId The Rule ID to update.
    * @param {boolean} reviewRequired The review required flag to be set.
@@ -4503,6 +4604,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_reviewuploads_save = async(baseUrlCS, ruleId, reviewRequired, reviewText, members, botAction) => {
+    this._obsolete('smartdoctype_rule_reviewuploads_save', "The 'Review uploads' bot is replaced by 'Upload with approval' - use smartdoctype_rule_uploadapproval_save().");
+
     if (this._logger === LogType.DEBUG) {
       console.debug(`smartdoctype_rule_reviewuploads_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, reviewRequired=${reviewRequired}, reviewText=${reviewText}, members=${members}, botAction=${botAction}`);
     }
@@ -4582,11 +4685,17 @@ class CSRestAPI {
   /**
    * Delete the Review Upload tab from a Smart Document Type Rule
    * 
+   * @deprecated OBSOLETE: the 'Review uploads' bot is replaced by 'Upload with approval' - use smartdoctype_rule_uploadapproval_delete() instead.
+   * Since CS 25.4 the bot can be disabled on the system (it is on a fresh CS 26.4 installation); the call is then rejected with 'Review uploads bot is not supported'.
+   * The function is kept for older Content Server versions.
+   * 
    * @param {string} baseUrlCS The URL to be called. I.e. http://content-server/otcs/cs.exe
    * @param {number} ruleId The Rule ID to update.
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_reviewuploads_delete = async(baseUrlCS, ruleId) => {
+    this._obsolete('smartdoctype_rule_reviewuploads_delete', "The 'Review uploads' bot is replaced by 'Upload with approval' - use smartdoctype_rule_uploadapproval_delete().");
+
     if (this._logger === LogType.DEBUG) {
       console.debug(`smartdoctype_rule_reviewuploads_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
     }
@@ -4973,6 +5082,239 @@ class CSRestAPI {
   }
 
   /**
+   * Get the form (data, schema and options) of one or several tabs (bots) of a Smart Document Type Rule.
+   * Use it to find out which parameters a bot expects on your Content Server version - especially for the bots added in newer versions:
+   * 'signer' (CS 26.2 and later), 'permissions' and 'renamedocument' (CS 26.4 and later).
+   *
+   * @param {string} baseUrlCS The URL to be called. I.e. http://content-server/otcs/cs.exe
+   * @param {number} ruleId The Rule ID to get the forms.
+   * @param {Array} botKeys The keys of the bots. I.e. ['renamedocument']. Known keys: context, makemandatory, completenesscheck, createdocument, uploadcontrol, uploadwithapproval, reminder, deletecontrol, deletewithapproval, signer, permissions, renamedocument
+   * @param {boolean} forCreate true: get the form with the default values to add the bot to the rule. false: get the form of the bots which are already added to the rule.
+   * @returns {Array} the forms. I.e. [{'bot_key': 'renamedocument', 'title': 'Rename document', 'data': {'rename_rule_expression': ''}, 'schema': {...}, 'options': {...}}]
+   */
+  smartdoctype_rule_bot_form_get = async(baseUrlCS, ruleId, botKeys, forCreate) => {
+    if (this._logger === LogType.DEBUG) {
+      console.debug(`smartdoctype_rule_bot_form_get() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, botKeys=${botKeys}, forCreate=${forCreate}`);
+    }
+
+    let retval = [];
+    let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots`;
+    }
+    try {
+      let baseUrl = this._checkUrl(baseUrlCS);
+
+      let params = { 'bot_key': botKeys };
+      if (forCreate) {
+        params['action'] = 'create';
+      }
+
+      let get_data = this._getUrlEncodedData(params);
+      let req_headers = {
+            'User-Agent': this._userAgent,
+            'Content-Type': 'application/json'
+      };
+
+      req_headers = this._addAuthHeader(req_headers);
+      // CS 26.2 and later read the Referer header to build the form of the bot 'createdocument' - without it the response is empty
+      req_headers['Referer'] = this._refererUrl(baseUrl);
+
+      let options = {
+          hostname: baseUrl['host'],
+          port: baseUrl['port'],
+          path: baseUrl['path'] + apiendpoint + ('?' + get_data) || '',
+          method: 'GET',
+          headers: req_headers
+      };
+
+      let res = [];
+      if (baseUrl['protocol'] === "https") {
+        res = await this.doCallHttps(null, options);
+      } else {
+        res = await this.doCallHttp(null, options);
+      }
+
+      if (res['statusCode'] === 200) {
+        const body = res['body'].toString("utf8");
+        if (body) {
+          const jres = JSON.parse(body);
+
+          if (jres && jres.hasOwnProperty('results') && jres['results'].hasOwnProperty('forms')) {
+            retval = jres['results']['forms'];
+          }
+        }
+      } else if(res['statusCode'] === 401) {
+        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+      } else {
+        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+      }
+    } catch(innerErr) {
+      if (innerErr instanceof LoginTimeoutException) {
+        throw innerErr;
+      } else {
+        let error_message = `Error in smartdoctype_rule_bot_form_get() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
+        console.error(error_message);
+        throw new Error(error_message);
+      }
+    }
+
+    if (this._logger === LogType.DEBUG) {
+      console.debug(`smartdoctype_rule_bot_form_get() finished: ${JSON.stringify(retval)}`);
+    }
+    return retval;
+  }
+
+  /**
+   * Add/update any tab (bot) of a Smart Document Type Rule with the parameters of the bot.
+   * Use it for bots without an own function: 'signer' (CS 26.2 and later), 'permissions' and 'renamedocument' (CS 26.4 and later).
+   * The expected parameters are returned by smartdoctype_rule_bot_form_get().
+   *
+   * @param {string} baseUrlCS The URL to be called. I.e. http://content-server/otcs/cs.exe
+   * @param {number} ruleId The Rule ID to update.
+   * @param {string} botKey The key of the bot. I.e. 'renamedocument'
+   * @param {object} data The parameters of the bot. I.e. {'rename_rule_expression': {'expressionText': '', 'expressionData': [], 'expressionDataKey': ''}}
+   * @param {string} botAction The action: use 'add' to create the tab or 'update' to update the values.
+   * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
+   */
+  smartdoctype_rule_bot_save = async(baseUrlCS, ruleId, botKey, data, botAction) => {
+    if (this._logger === LogType.DEBUG) {
+      console.debug(`smartdoctype_rule_bot_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, botKey=${botKey}, data=${JSON.stringify(data)}, botAction=${botAction}`);
+    }
+
+    let retval = {};
+    let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/${botKey}`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/${botKey}`;
+    }
+    try {
+      let baseUrl = this._checkUrl(baseUrlCS);
+
+      let botData = Object.assign({}, data || {});  // copy object
+      botData['bot_action'] = botAction;
+
+      let params = { 'body': JSON.stringify(botData) };
+      let post_data = this._getUrlEncodedData(params);
+      let req_headers = {
+            'User-Agent': this._userAgent,
+            'Content-Type': 'application/x-www-form-urlencoded'
+      };
+
+      req_headers = this._addAuthHeader(req_headers);
+
+      let options = {
+          hostname: baseUrl['host'],
+          port: baseUrl['port'],
+          path: baseUrl['path'] + apiendpoint,
+          method: 'PUT',
+          headers: req_headers
+      };
+
+      let res = "";
+      if (baseUrl['protocol'] === "https") {
+        res = await this.doCallHttps(post_data, options);
+      } else {
+        res = await this.doCallHttp(post_data, options);
+      }
+
+      if (res['statusCode'] === 200) {
+        const jres = JSON.parse(res['body'].toString("utf8"));
+
+        if (jres && jres.hasOwnProperty('results')) {
+          retval = jres['results'];
+        }
+      } else if(res['statusCode'] === 401) {
+        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+      } else {
+        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+      }
+    } catch(innerErr) {
+      if (innerErr instanceof LoginTimeoutException) {
+        throw innerErr;
+      } else {
+        let error_message = `Error in smartdoctype_rule_bot_save() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
+        console.error(error_message);
+        throw new Error(error_message);
+      }
+    }
+
+    if (this._logger === LogType.DEBUG) {
+      console.debug(`smartdoctype_rule_bot_save() finished: ${JSON.stringify(retval)}`);
+    }
+    return retval;
+  }
+
+  /**
+   * Delete any tab (bot) from a Smart Document Type Rule.
+   * Use it for bots without an own function: 'signer' (CS 26.2 and later), 'permissions' and 'renamedocument' (CS 26.4 and later).
+   *
+   * @param {string} baseUrlCS The URL to be called. I.e. http://content-server/otcs/cs.exe
+   * @param {number} ruleId The Rule ID to update.
+   * @param {string} botKey The key of the bot. I.e. 'renamedocument'
+   * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
+   */
+  smartdoctype_rule_bot_delete = async(baseUrlCS, ruleId, botKey) => {
+    if (this._logger === LogType.DEBUG) {
+      console.debug(`smartdoctype_rule_bot_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, botKey=${botKey}`);
+    }
+
+    let retval = {};
+    let apiendpoint = `api/v2/smartdocumenttypes/rules/${ruleId}/bots/${botKey}`;
+    if (this._apimEnabled) {
+      apiendpoint = `v2/smartdocumenttypes/rules/${ruleId}/bots/${botKey}`;
+    }
+    try {
+      let baseUrl = this._checkUrl(baseUrlCS);
+      let req_headers = {
+            'User-Agent': this._userAgent,
+            'Content-Type': 'application/json'
+      };
+
+      req_headers = this._addAuthHeader(req_headers);
+
+      let options = {
+          hostname: baseUrl['host'],
+          port: baseUrl['port'],
+          path: baseUrl['path'] + apiendpoint,
+          method: 'DELETE',
+          headers: req_headers
+      };
+
+      let res = "";
+      if (baseUrl['protocol'] === "https") {
+        res = await this.doCallHttps(null, options);
+      } else {
+        res = await this.doCallHttp(null, options);
+      }
+
+      if (res['statusCode'] === 200) {
+        const jres = JSON.parse(res['body'].toString("utf8"));
+
+        if (jres && jres.hasOwnProperty('results')) {
+          retval = jres['results'];
+        }
+      } else if(res['statusCode'] === 401) {
+        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+      } else {
+        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+      }
+    } catch(innerErr) {
+      if (innerErr instanceof LoginTimeoutException) {
+        throw innerErr;
+      } else {
+        let error_message = `Error in smartdoctype_rule_bot_delete() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
+        console.error(error_message);
+        throw new Error(error_message);
+      }
+    }
+
+    if (this._logger === LogType.DEBUG) {
+      console.debug(`smartdoctype_rule_bot_delete() finished: ${JSON.stringify(retval)}`);
+    }
+    return retval;
+  }
+
+  /**
    * Search for a Business Workspace by Business Object Type and ID
    * 
    * @param {string} baseUrlCS The URL to be called. I.e. http://content-server/otcs/cs.exe
@@ -4995,7 +5337,7 @@ class CSRestAPI {
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
-      let params = { 'where_ext_system_id': logicalSystem, 'where_bo_type': boType, 'where_bo_id': boId, 'expanded_view': 0, 'page': page, 'limit': 200 };
+      let params = { 'where_ext_system_id': logicalSystem, 'where_bo_type': boType, 'where_bo_id': boId, 'expanded_view': 0, 'page': (page && page > 0) ? page : 1, 'limit': 200 };
 
       let get_data = this._getUrlEncodedData(params);
       let req_headers = {
@@ -5112,6 +5454,10 @@ class CSRestAPI {
             let item = items[i];
             if(item['data'] && item['data']['properties']) {
               let line = {'classification_id': item["data"]["properties"]["classification_id"], 'classification_name': item["data"]["properties"]["classification_name"], 'classification_description': item["data"]["properties"]["classification_description"], 'category_id': item["data"]["properties"]["category_id"], 'location': item["data"]["properties"]["location"], 'document_generation': item["data"]["properties"]["document_generation"], 'required': item["data"]["properties"]["required"], 'template_id': item["data"]["properties"]["template_id"]};
+              if (item['data']['properties'].hasOwnProperty('category_ids')) {
+                // CS 26.4 and later: the based on category and the additional categories of the document type
+                line['category_ids'] = item['data']['properties']['category_ids'];
+              }
               retval.push(line);
             }
           }
@@ -5213,6 +5559,9 @@ class CSRestAPI {
   /**
    * Upload Document into HR workspace from a Local File. Used in CS Version 24.2 and prior.
    * 
+   * @deprecated OBSOLETE: one-shot endpoint v2/businessobjects/<logicalSystem>/<boType>/<boId>/hrdocuments. It is still available in CS 26.4,
+   * but businessworkspace_hr_upload_file() is the way to go since CS 24.3.
+   * 
    * @param {string} baseUrlCS The URL to be called. I.e. http://content-server/otcs/cs.exe
    * @param {string} logicalSystem The Logical System customized under the Connections to Business Applications (External Systems). I.e. SuccessFactors
    * @param {string} boType The Business Object Type. I.e. sfsf:user or BUS1065
@@ -5225,6 +5574,8 @@ class CSRestAPI {
    * @returns {number} the new node id of the uploaded document
    */
   businessworkspace_hr_upload_file_depricated = async(baseUrlCS, logicalSystem, boType, boId, localFolder, localFileName, remoteFileName, documentType, dateOfOrigin) => {
+    this._obsolete('businessworkspace_hr_upload_file_depricated', 'Use businessworkspace_hr_upload_file() for CS 24.3 and later.');
+
     if (this._logger === LogType.DEBUG) {
       console.debug(`businessworkspace_hr_upload_file_depricated() start: baseUrlCS=${baseUrlCS}, logicalSystem=${logicalSystem}, boType=${boType}, boId=${boId}, localFolder=${localFolder}, localFileName=${localFileName}, remoteFileName=${remoteFileName}, documentType=${documentType}, dateOfOrigin=${dateOfOrigin}`);
     }
@@ -5301,6 +5652,9 @@ class CSRestAPI {
   /**
    * Upload Document into HR workspace as Byte Array. Used in CS Version 24.2 and prior.
    * 
+   * @deprecated OBSOLETE: one-shot endpoint v2/businessobjects/<logicalSystem>/<boType>/<boId>/hrdocuments. It is still available in CS 26.4,
+   * but businessworkspace_hr_upload_bytes() is the way to go since CS 24.3.
+   * 
    * @param {string} baseUrlCS The URL to be called. I.e. http://content-server/otcs/cs.exe
    * @param {string} logicalSystem The Logical System customized under the Connections to Business Applications (External Systems). I.e. SuccessFactors
    * @param {string} boType The Business Object Type. I.e. sfsf:user or BUS1065
@@ -5312,6 +5666,8 @@ class CSRestAPI {
    * @returns {number} the new node id of the uploaded document
    */
   businessworkspace_hr_upload_bytes_depricated = async(baseUrlCS, logicalSystem, boType, boId, contentBuffer, remoteFileName, documentType, dateOfOrigin) => {
+    this._obsolete('businessworkspace_hr_upload_bytes_depricated', 'Use businessworkspace_hr_upload_bytes() for CS 24.3 and later.');
+
     if (this._logger === LogType.DEBUG) {
       console.debug(`businessworkspace_hr_upload_bytes_depricated() start: baseUrlCS=${baseUrlCS}, logicalSystem=${logicalSystem}, boType=${boType}, boId=${boId}, contentBuffer=${contentBuffer}, remoteFileName=${remoteFileName}, documentType=${documentType}, dateOfOrigin=${dateOfOrigin}`);
     }
@@ -5515,7 +5871,7 @@ class CSRestAPI {
               console.debug(`businessworkspace_hr_upload_file() postupload finished: ${JSON.stringify(jres)}`);
             }
 
-            if (category) {
+            if (this._hasEntries(category)) {
               res = await this.node_category_update(baseUrlCS, retval, categoryId, category);
               if (this._logger === LogType.DEBUG) {
                 console.debug(`businessworkspace_hr_upload_file() -> node_category_add() finished: ${JSON.stringify(res)}`);
@@ -5677,7 +6033,7 @@ class CSRestAPI {
               console.debug(`businessworkspace_hr_upload_bytes() postupload finished: ${JSON.stringify(jres)}`);
             }
 
-            if (category) {
+            if (this._hasEntries(category)) {
               res = await this.node_category_update(baseUrlCS, retval, categoryId, category);
               if (this._logger === LogType.DEBUG) {
                 console.debug(`businessworkspace_hr_upload_file() -> node_category_add() finished: ${JSON.stringify(res)}`);
