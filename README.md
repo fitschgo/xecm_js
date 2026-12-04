@@ -5,7 +5,7 @@ The API documentation is available on [OpenText Developer](https://developer.ope
 A detailed documentation of this package is available [on GitHub](https://github.com/fitschgo/xecm_js).
 Our Homepage is: [xECM SuccessFactors Knowledge](https://www.xecm-successfactors.com/xecm-knowledge.html)
 
-Version 26.4 is tested against Content Server 25.4 and 26.4 - see [What is new in 26.4](#what-is-new-in-264) and [Obsolete REST API endpoints](#obsolete-rest-api-endpoints).
+Version 26.4 is tested against Content Server 25.4 and 26.4 - see [What is new in 26.4.1](#what-is-new-in-2641), [What is new in 26.4](#what-is-new-in-264) and [Obsolete REST API endpoints](#obsolete-rest-api-endpoints).
 
 # Quick start
 
@@ -79,7 +79,72 @@ mainProg();
     // get OTDS Bearer Token with client id and client secret
     let csapi = new CSRestAPI(xecm.LoginType.OTDS_BEARER, dshost, 'oauth-user', 'gU5p8....4KZ', true, xecm.LogType.INFO);  // use xecm.LogType.ERROR to reduce logging
     await csapi.doLogin();
+
+    // get OTDSTicket with client id and client secret (oAuth2 client, scope 'otdsssoticket') - the calls send the header OTDSTicket
+    let csapi = new CSRestAPI(xecm.LoginType.OTDS_CLIENT_TICKET, dshost, 'oauth-user', 'gU5p8....4KZ', true, xecm.LogType.INFO);
+    await csapi.doLogin();
 ```
+
+## Ticket, Timeout, User-Agent and Logging
+The last parameter of the constructor is an optional object - after the (optional) APIM parameters.
+```js
+    // read the ticket (OTCSTicket, OTDSTicket or Bearer Token - depending on the login type) and the login type
+    let ticket = csapi.ticket;
+    let loginType = csapi.loginType;
+
+    // use an existing ticket: no login is done - username and password can be left empty, doLogin() is not needed
+    let csapi = new xecm.CSRestAPI(xecm.LoginType.OTCS_TICKET, `${cshost}${cspath}`, '', '', true, xecm.LogType.INFO, '', '', '', '', '', { ticket: ticket });
+
+    // replace the ticket of an existing instance - i.e. after a re-login somewhere else
+    csapi.ticket = newTicket;
+
+    // set a timeout in milliseconds for every call: the call is stopped if the server does not answer. Default is 0 (no timeout)
+    let csapi = new xecm.CSRestAPI(xecm.LoginType.OTCS_TICKET, `${cshost}${cspath}`, 'myuser', 's#cret', true, xecm.LogType.INFO, '', '', '', '', '', { timeout: 30000 });
+    csapi.timeout = 120000;
+
+    // set an own User-Agent header - default is 'Chrome xECM'
+    let csapi = new xecm.CSRestAPI(xecm.LoginType.OTCS_TICKET, `${cshost}${cspath}`, 'myuser', 's#cret', true, xecm.LogType.INFO, '', '', '', '', '', { userAgent: 'my-script/1.0' });
+    csapi.userAgent = 'my-script/1.1';
+
+    // logging: tickets, tokens, passwords and client secrets are written as *** on every log level
+    // write to the console: only errors (xecm.LogType.ERROR or null), the steps of the login (xecm.LogType.INFO) or every request and response (xecm.LogType.DEBUG)
+    let csapi = new xecm.CSRestAPI(xecm.LoginType.OTCS_TICKET, `${cshost}${cspath}`, 'myuser', 's#cret', true, xecm.LogType.DEBUG);
+
+    // or pass an own logger: an object with the functions info(), debug() and error() - i.e. console or the logger of your application
+    const lines = [];
+    const myLogger = {
+        info: (message) => lines.push(`INFO ${message}`),
+        debug: (message) => lines.push(`DEBUG ${message}`),   // leave debug() away to get no debug output
+        error: (message) => lines.push(`ERROR ${message}`)
+    };
+    let csapi = new xecm.CSRestAPI(xecm.LoginType.OTCS_TICKET, `${cshost}${cspath}`, 'myuser', 's#cret', true, myLogger);
+```
+
+## Error Handling
+```js
+    try {
+        let res = await csapi.node_get(`${cshost}${cspath}`, nodeId, ['id', 'name'], false, false, false);
+    } catch(innerErr) {
+        if (innerErr instanceof xecm.LoginTimeoutException) {
+            // HTTP status 401: the ticket is not valid anymore - do a re-login
+            console.error(`${innerErr.statusCode} -> ${innerErr.url}`);
+        } else if (innerErr instanceof xecm.CSRestAPIException) {
+            // every other rejected call: statusCode, responseText and url of the call
+            if (innerErr.statusCode === 404) {
+                console.error(`Node ${nodeId} not found: ${innerErr.responseText}`);
+            } else {
+                console.error(`${innerErr.statusCode} -> ${innerErr.url}: ${innerErr.responseText}`);
+            }
+        } else if (innerErr.code === 'ETIMEDOUT') {
+            // the timeout was exceeded - connection problems are thrown as Error with the code of the network error (i.e. ECONNREFUSED, ETIMEDOUT)
+            console.error(`Timeout: ${innerErr.message}`);
+        } else {
+            console.error(`General Error: ${innerErr}`);
+        }
+    }
+```
+`LoginTimeoutException` is a `CSRestAPIException`, and both are an `Error`: existing `catch` blocks keep working.
+`doLogin()` and the download functions `node_download_file()` and `node_download_bytes()` throw a `CSRestAPIException` without a status code (`statusCode` is `null`) if the connection fails.
 
 ## Node Functions (folder, document, ...)
 ```js
@@ -100,6 +165,13 @@ mainProg();
 
     // get sub nodes - load classifications
     let res = await csapi.subnodes_get(`${cshost}${cspath}`, nodeId, ['id', 'name'], false, false, true, 1);  // page 1 contains 10 sub items
+
+    // get sub nodes - own page size, sorted, filtered by name and type: (..., page, limit, sort, whereName, whereType)
+    let res = await csapi.subnodes_get(`${cshost}${cspath}`, nodeId, ['id', 'name'], false, false, false, 1, 50, 'desc_modify_date', 'Contract', [0, 144]);  // 50 folders and documents with 'Contract' in the name, newest first
+    console.log(`${res['total_count']} sub nodes in total, page ${res['page']} of ${res['page_total']} with ${res['limit']} per page`);  // limit is the page size the server used - Content Server limits it itself (i.e. to 100)
+
+    // get sub nodes - only sorted (pass undefined for the parameters not needed)
+    let res = await csapi.subnodes_get(`${cshost}${cspath}`, nodeId, ['id', 'name'], false, false, false, 1, undefined, 'asc_name');
 
     // filter subnodes
     let res = await csapi.subnodes_filter(`${cshost}${cspath}`, 30622, 'OTHCM_WS_Employee_Categories', false, true);
@@ -563,7 +635,7 @@ mainProg();
         await csapi.doLogin();
 
         let req_headers = {
-            'User-Agent': csapi._userAgent,
+            'User-Agent': csapi.userAgent,
             'Content-Type': 'application/json'
         };
         req_headers = csapi._addAuthHeader(req_headers);
@@ -586,11 +658,28 @@ mainProg();
         } else if(res['statusCode'] === 401) {
             throw new xecm.LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
         } else {
-            throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+            throw new xecm.CSRestAPIException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`, res['statusCode'], res['body'].toString('utf8'), res['url']);
         }
     }
     mainProg();
 ```
+The result of `doCallHttp()` and `doCallHttps()` has the structure `{ 'statusCode': 200, 'body': Buffer, 'url': '...', 'headers': {} }`. If there is no response (connection refused, timeout) the `Error` of Node.js is thrown - with its `code`, i.e. `ECONNREFUSED` or `ETIMEDOUT`.
+
+# What is new in 26.4.1
+
+- Timeout: new option `timeout` (milliseconds) of the constructor and property `timeout`. It is used for every call: the call is stopped if the server does not answer. Default is 0 - no timeout, as before.
+- Ticket: the property `ticket` returns the OTCSTicket, OTDSTicket or Bearer Token of the login and can be set. With the new option `ticket` of the constructor an existing ticket is used and no login is done. The property `loginType` returns the login type.
+- New login type `LoginType.OTDS_CLIENT_TICKET`: OTDSTicket for an oAuth2 client (client id and client secret, scope `otdsssoticket`).
+- New exception `CSRestAPIException` with `statusCode`, `responseText` and `url` - thrown by every rejected call. `LoginTimeoutException` is derived from it. The texts of the messages did not change. A call without response (connection refused, timeout) throws an `Error` with the `code` of the network error, as before; `doLogin()` and the downloads throw a `CSRestAPIException` without status.
+- Fixed: `node_download_file()` and `node_download_bytes()` report the status of a rejected download (401 throws a `LoginTimeoutException`), end with an exception if the connection fails or the local folder does not exist, leave no empty or partial file behind and respect `verifySSL = false` for https.
+- Fixed: `node_upload_file()` and the HR upload functions end with an exception if the local file does not exist - instead of an unhandled error of the file stream.
+- Fixed: `businessworkspace_hr_upload_file()` and `businessworkspace_hr_upload_bytes()` evaluate the result of the classification step independent of the log level: a failed step throws an error and removes the uploaded document.
+- Fixed: the login of an Azure APIM gateway uses the protocol of the APIM login URL and reports a failed login.
+- Logging: tickets, tokens, passwords and client secrets are masked (`***`) in all log messages on every log level. The message `XECMLogin successful` does not contain the ticket anymore and is written with `LogType.INFO` and `LogType.DEBUG` only. `LogType.DEBUG` writes requests and responses in a readable form. The parameter `logger` accepts an object with the functions `info()`, `debug()` and `error()` besides `LogType.ERROR`, `LogType.INFO` and `LogType.DEBUG`.
+- `subnodes_get()`: new optional parameters `limit`, `sort`, `whereName` and `whereType`; the result contains `total_count`, `page` and `limit` in addition. `limit` is the page size the server used: Content Server limits the page size itself (i.e. to 100).
+- User-Agent: new option `userAgent` of the constructor and property `userAgent`. Default is `Chrome xECM`, as before.
+- `doCallHttp()` and `doCallHttps()` return `url` and `headers` in addition.
+- All new parameters are optional: existing calls keep working.
 
 # What is new in 26.4
 

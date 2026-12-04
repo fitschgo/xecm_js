@@ -8,15 +8,65 @@ const LoginType = {
   OTCS_TICKET: 'OTCS_TICKET',
   OTDS_TICKET: 'OTDS_TICKET',
   OTDS_BEARER: 'OTDS_BEARER',
-  APIM_OTCS_TICKET: 'APIM_OTCS_TICKET'
+  APIM_OTCS_TICKET: 'APIM_OTCS_TICKET',
+  OTDS_CLIENT_TICKET: 'OTDS_CLIENT_TICKET'
 };
 
 const LogType = {
+  ERROR: 'ERROR',
   INFO:  'INFO',
   DEBUG: 'DEBUG'
 };
 
-class LoginTimeoutException extends Error {}
+// what is written instead of a secret in any log output
+const LOG_MASK = '***';
+// headers and fields whose values never reach a log
+const SENSITIVE_HEADERS = ['otcsticket', 'otdsticket', 'authorization', 'proxy-authorization', 'cookie', 'set-cookie'];
+const SENSITIVE_FIELDS = 'password|client_secret|ticket|otcsticket|otdsticket|access_token|refresh_token|id_token|llcookie|authorization|cookie|set-cookie';
+const MASK_HEADER_LINE = new RegExp('^([ \\t]*(?:otcsticket|otdsticket|authorization|proxy-authorization|cookie|set-cookie)[ \\t]*:[ \\t]*)[^\\r\\n]*', 'gim');
+const MASK_FIELD_QUOTED = new RegExp('((["\'])(?:' + SENSITIVE_FIELDS + ')\\2\\s*:\\s*)(["\'])(?:\\\\.|(?!\\3)[^\\\\])*\\3', 'gi');
+const MASK_FIELD_ESCAPED = new RegExp('(\\\\"(?:' + SENSITIVE_FIELDS + ')\\\\"\\s*:\\s*\\\\")(?:[^"\\\\]|\\\\(?!"))*(\\\\")', 'gi');
+const MASK_FIELD_FORM = new RegExp('\\b(password|client_secret|ticket|otcsticket|otdsticket|access_token|refresh_token|id_token)=[^&\\s"\'<>]*', 'gi');
+const MASK_AUTH_SCHEME = new RegExp('\\b(Bearer|Basic)[ \\t]+[A-Za-z0-9._~+/=-]+', 'g');
+const MASK_INLINE = new RegExp('\\b(otcsticket|otdsticket|llcookie)(\\s*[:=]\\s*)(["\']?)[^\\s"\',;&}]+\\3', 'gi');
+
+/**
+ * Error of a REST API call.
+ *
+ * statusCode is the HTTP status of the response - null if there was no response (i.e. connection refused, timeout).
+ * responseText is the body of the response and url the called URL.
+ */
+class CSRestAPIException extends Error {
+  /**
+   * @param {string} message The error message
+   * @param {number} statusCode The HTTP status of the response or null
+   * @param {string} responseText The body of the response or null
+   * @param {string} url The called URL or null
+   */
+  constructor(message, statusCode = null, responseText = null, url = null) {
+    super(message);
+    this.name = 'CSRestAPIException';
+    this.statusCode = statusCode;
+    this.responseText = responseText;
+    this.url = url;
+  }
+}
+
+/**
+ * The ticket has been invalidated since the last login (HTTP status 401) - do a re-login.
+ */
+class LoginTimeoutException extends CSRestAPIException {
+  /**
+   * @param {string} message The error message
+   * @param {number} statusCode The HTTP status of the response - default 401
+   * @param {string} responseText The body of the response or null
+   * @param {string} url The called URL or null
+   */
+  constructor(message, statusCode = 401, responseText = null, url = null) {
+    super(message, statusCode, responseText, url);
+    this.name = 'LoginTimeoutException';
+  }
+}
 
 /**
  * Content Server Rest API class - do Login and get OTCSTicket, OTDSTicket or Bearer Token and do calls
@@ -26,6 +76,8 @@ class CSRestAPI {
   _userAgent = 'Chrome xECM';
   _baseUrl = '';
   _ticket = '';
+  _ticketProvided = false;
+  _timeout = 0;
   _usr = '';
   _pwd = '';
   _apimEnabled = false;
@@ -42,20 +94,21 @@ class CSRestAPI {
 
   /**
    * Constructor
-   * 
-   * @param {LoginType} loginType The type of login OTCSTicket, OTDSTicket or OTDSBearerToken
+   *
+   * @param {LoginType} loginType The type of login OTCSTicket, OTDSTicket, OTDSBearerToken or the OTDSTicket of an oAuth2 client (LoginType.OTDS_CLIENT_TICKET)
    * @param {string} loginUrl The base URL of the OTCS or OTDS Server.
    * @param {string} userOrClientId The username of the user or client ID of the oAuth2 client (depending on the login_type).
    * @param {string} pwOrClientSecret The password of the user or client secret of the oAuth2 client (depending on the login_type).
    * @param {boolean} verifySSL Should the SSL Certificate be verified
-   * @param {LoginType} logger The logging object to use for all log messages.
+   * @param {LogType|object} logger LogType.ERROR, LogType.INFO or LogType.DEBUG to write to the console - or an object with the functions info(), debug() and error() (i.e. console or your own logger). Secrets (tickets, tokens, passwords) are masked in every log output.
    * @param {string} apimLoginUrl The Azure Login URL i.e. https://login.microsoftonline.com/<uid>/v2.0/token
    * @param {string} apimGrantType The grant_type used - i.e. client_credentials.
    * @param {string} apimClientId The client_id - corresponds to a uid
    * @param {string} apimClientSecret The client_secret
    * @param {string} apimScope The scope - i.e. api://<uid>/.default
+   * @param {object} options Optional settings: { timeout: 30000, userAgent: 'my agent', ticket: '<existing ticket or token>' }. timeout: milliseconds a call may wait for the server (not set = no limit). userAgent: the User-Agent header (default 'Chrome xECM'). ticket: use this ticket or token of the given loginType instead of doing a login.
    */
-  constructor(loginType, loginUrl, userOrClientId, pwOrClientSecret, verifySSL, logger, apimLoginUrl='', apimGrantType='', apimClientId='', apimClientSecret='', apimScope='') {
+  constructor(loginType, loginUrl, userOrClientId, pwOrClientSecret, verifySSL, logger, apimLoginUrl='', apimGrantType='', apimClientId='', apimClientSecret='', apimScope='', options={}) {
     try {
         this._logger = logger || null;
         this._verifySSL = verifySSL;
@@ -78,260 +131,576 @@ class CSRestAPI {
           this._apimClientSecret = '';
           this._apimScope = '';
         }
+
+        options = options || {};
+        if (options['timeout'] !== undefined && options['timeout'] !== null) {
+          this.timeout = options['timeout'];
+        }
+        if (options['userAgent']) {
+          this.userAgent = options['userAgent'];
+        }
+        if (options['ticket']) {
+          this._ticket = String(options['ticket']);
+          this._ticketProvided = true;
+        }
     } catch (err) {
         const errorMessage = `XECMLogin Error during init: ${err.message}`;
-        console.error(errorMessage);
-        throw new Error(errorMessage);
+        this._log('error', errorMessage);
+        throw this._wrapError(errorMessage, err);
     }
   }
 
   /**
-   * Do HTTPS Call
-   * 
-   * @param {string} postData 
-   * @param {object} options object containing the request information
-   * @returns {object} with structure { 'statusCode': 200, 'body': 'result string' }
+   * The ticket or token of the login: OTCSTicket, OTDSTicket or Bearer Token (depending on the loginType).
+   * It can be set, i.e. to continue with a ticket of another session.
    */
-  doCallHttps = (postData, options) => {
-    // a body without Content-Length is sent chunked - Content Server behind Tomcat rejects such a PUT with status 400
-    this._setContentLength(postData, options);
+  get ticket() {
+    return this._ticket;
+  }
 
+  set ticket(value) {
+    this._ticket = value ? String(value) : '';
+  }
+
+  /**
+   * The type of login (LoginType) - read only.
+   */
+  get loginType() {
+    return this._loginType;
+  }
+
+  /**
+   * The time in milliseconds a call may wait for the server (connect and wait for data). 0 = no limit.
+   */
+  get timeout() {
+    return this._timeout;
+  }
+
+  set timeout(value) {
+    if (value === undefined || value === null) {
+      this._timeout = 0;
+      return;
+    }
+    const ms = Number(value);
+    if (!Number.isFinite(ms) || ms < 0) {
+      throw new Error(`timeout must be a number of milliseconds: ${value}`);
+    }
+    this._timeout = ms;
+  }
+
+  /**
+   * The User-Agent header sent with every call - default 'Chrome xECM'.
+   */
+  get userAgent() {
+    return this._userAgent;
+  }
+
+  set userAgent(value) {
+    this._userAgent = value ? String(value) : 'Chrome xECM';
+  }
+
+  /**
+   * Is the info log on?
+   *
+   * @returns {boolean} true if info messages are written
+   */
+  _isInfo() {
+    const logger = this._logger;
+    if (logger && typeof logger === 'object') {
+      return typeof logger.info === 'function';
+    }
+    return logger === LogType.INFO || logger === LogType.DEBUG;
+  }
+
+  /**
+   * Is the debug log on?
+   *
+   * @returns {boolean} true if debug messages are written
+   */
+  _isDebug() {
+    const logger = this._logger;
+    if (logger && typeof logger === 'object') {
+      return typeof logger.debug === 'function';
+    }
+    return logger === LogType.DEBUG;
+  }
+
+  /**
+   * The secrets of this instance in the forms they can appear in a log.
+   *
+   * @returns {Array} list of strings - longest first
+   */
+  _secretValues() {
+    const out = new Set();
+    for (const value of [this._ticket, this._pwd, this._apimBearerToken, this._apimClientSecret]) {
+      if (typeof value === 'string' && value.length >= 4) {
+        out.add(value);
+        out.add(encodeURIComponent(value));
+        out.add(JSON.stringify(value).slice(1, -1));
+      }
+    }
+    if (typeof this._usr === 'string' && typeof this._pwd === 'string' && this._pwd.length >= 4) {
+      out.add(Buffer.from(this._usr + ':' + this._pwd, 'utf-8').toString('base64'));
+    }
+    return Array.from(out).sort((a, b) => b.length - a.length);
+  }
+
+  /**
+   * Mask all secrets in a text: tickets, tokens, passwords and client secrets never reach a log.
+   *
+   * @param {string} text the text to be logged
+   * @returns {string} the text without secrets
+   */
+  _mask(text) {
+    let out = typeof text === 'string' ? text : String(text);
+    for (const secret of this._secretValues()) {
+      if (out.includes(secret)) {
+        out = out.split(secret).join(LOG_MASK);
+      }
+    }
+    out = out.replace(MASK_HEADER_LINE, `$1${LOG_MASK}`);
+    out = out.replace(MASK_FIELD_QUOTED, `$1$3${LOG_MASK}$3`);
+    out = out.replace(MASK_FIELD_ESCAPED, `$1${LOG_MASK}$2`);
+    out = out.replace(MASK_FIELD_FORM, `$1=${LOG_MASK}`);
+    out = out.replace(MASK_AUTH_SCHEME, `$1 ${LOG_MASK}`);
+    out = out.replace(MASK_INLINE, `$1$2$3${LOG_MASK}$3`);
+    return out;
+  }
+
+  /**
+   * Write a log message - the only place which writes log output. Secrets are masked.
+   *
+   * @param {string} level error, warn, info or debug
+   * @param {string} message the message
+   */
+  _log(level, message) {
+    const text = this._mask(message);
+    const logger = this._logger;
+    if (logger && typeof logger === 'object') {
+      const fn = typeof logger[level] === 'function' ? logger[level] : (level === 'warn' && typeof logger.error === 'function' ? logger.error : null);
+      if (fn) {
+        fn.call(logger, text);
+      } else if (level === 'error') {
+        console.error(text);
+      } else if (level === 'warn') {
+        console.warn(text);
+      }
+      return;
+    }
+    if (level === 'error') {
+      console.error(text);
+    } else if (level === 'warn') {
+      console.warn(text);
+    } else if (level === 'info') {
+      if (logger === LogType.INFO || logger === LogType.DEBUG) {
+        console.info(text);
+      }
+    } else if (logger === LogType.DEBUG) {
+      console.debug(text);
+    }
+  }
+
+  /**
+   * Build the exception of a response with an error status.
+   *
+   * @param {object} res result of a call with structure { 'statusCode': 404, 'body': Buffer, 'url': '' }
+   * @param {boolean} loginTimeout true: the ticket is not valid anymore (status 401)
+   * @returns {CSRestAPIException} the exception - with statusCode, responseText and url
+   */
+  _httpError(res, loginTimeout = false) {
+    const text = (res && res['body'] !== undefined && res['body'] !== null) ? res['body'].toString('utf8') : '';
+    const status = res ? res['statusCode'] : null;
+    const url = (res && res['url']) ? res['url'] : null;
+    const message = `statusCode: ${status}: ${text}`;
+    if (loginTimeout) {
+      return new LoginTimeoutException(message, status, text, url);
+    }
+    return new CSRestAPIException(message, status, text, url);
+  }
+
+  /**
+   * Build the error thrown by a function: the message of the function and - if the server answered - its status.
+   *
+   * A CSRestAPIException is thrown if the server answered with an error status, and by the login and the downloads
+   * also if there was no response (statusCode is null then). Every other failure stays an Error, like before:
+   * i.e. a refused connection or a timeout of a call, with the code of the network error (ECONNREFUSED, ETIMEDOUT).
+   *
+   * @param {string} message the error message
+   * @param {Error} innerErr the caught error
+   * @param {boolean} always true: throw a CSRestAPIException also without a response (login)
+   * @returns {Error} the error to throw
+   */
+  _wrapError(message, innerErr, always = false) {
+    let ex;
+    if (innerErr instanceof CSRestAPIException || always) {
+      ex = new CSRestAPIException(
+        message,
+        (innerErr && typeof innerErr.statusCode === 'number') ? innerErr.statusCode : null,
+        (innerErr && typeof innerErr.responseText === 'string') ? innerErr.responseText : null,
+        (innerErr && innerErr.url) ? innerErr.url : null
+      );
+    } else {
+      ex = new Error(message);
+    }
+    if (innerErr && innerErr.code) {
+      ex.code = innerErr.code;
+    }
+    if (innerErr) {
+      ex.cause = innerErr;
+    }
+    return ex;
+  }
+
+  /**
+   * Give the error of a request a message: Node reports a refused connection to several addresses without one.
+   *
+   * @param {Error} err the error of the request
+   * @returns {Error} the same error
+   */
+  _networkError(err) {
+    if (err && !err.message) {
+      let message = '';
+      if (Array.isArray(err.errors)) {
+        message = err.errors.map(e => e.message).filter(m => m).join('; ');
+      }
+      err.message = message || (err.code ? String(err.code) : 'The request failed');
+    }
+    return err;
+  }
+
+  /**
+   * Build the exception of a download without response: connection refused, connection reset, timeout.
+   *
+   * @param {Error} err the error of the request
+   * @param {string} url the called URL
+   * @returns {CSRestAPIException} the exception - statusCode is null
+   */
+  _connectionError(err, url) {
+    if (err instanceof CSRestAPIException) {
+      if (!err.url) {
+        err.url = url;
+      }
+      return err;
+    }
+    const message = this._networkError(err).message;
+    const ex = new CSRestAPIException(message, null, null, url);
+    if (err && err.code) {
+      ex.code = err.code;
+    }
+    ex.cause = err;
+    return ex;
+  }
+
+  /**
+   * Prepare the options of a request: SSL certificate check and timeout.
+   *
+   * @param {object} options object containing the request information
+   * @param {boolean} isHttps true for https
+   * @returns {string} the URL of the request
+   */
+  _prepareRequest(options, isHttps) {
     // switch off SSL certificate check
-    if (!this._verifySSL) {
+    if (isHttps && !this._verifySSL) {
       options['rejectUnauthorized'] = false;
       options['requestCert'] = true;
       options['agent'] = false;
     }
+    // stop waiting for a server which does not answer
+    if (this._timeout > 0 && options['timeout'] === undefined) {
+      options['timeout'] = this._timeout;
+    }
+    const host = options['hostname'] || options['host'] || '';
+    const port = options['port'] ? `:${options['port']}` : '';
+    return `${isHttps ? 'https' : 'http'}://${host}${port}${options['path'] || ''}`;
+  }
+
+  /**
+   * Reject the call if the connection fails or the server does not answer in time.
+   *
+   * @param {object} req the request
+   * @param {object} options object containing the request information
+   * @param {string} url the called URL
+   * @param {function} fail called with the error: the one of Node, or an Error with the code ETIMEDOUT
+   */
+  _guardRequest(req, options, url, fail) {
+    req.on('timeout', () => {
+      const ex = new Error(`Request timed out after ${options['timeout']} ms`);
+      ex.code = 'ETIMEDOUT';
+      fail(ex);
+      req.destroy();
+    });
+    req.on('error', (err) => {
+      fail(this._networkError(err));
+    });
+  }
+
+  /**
+   * Write the request to the debug log - without secrets.
+   *
+   * @param {object} options object containing the request information
+   * @param {string} url the called URL
+   * @param {string|Buffer} postData the request body
+   * @param {string} note describes a body which is not logged (i.e. a file)
+   */
+  _logRequest(options, url, postData, note) {
+    if (!this._isDebug()) {
+      return;
+    }
+    const lines = ['========', 'Request', '========', `${options['method'] || 'GET'} ${url}`];
+    for (const [name, value] of Object.entries(options['headers'] || {})) {
+      lines.push(`${name}: ${SENSITIVE_HEADERS.includes(name.toLowerCase()) ? LOG_MASK : value}`);
+    }
+    if (typeof postData === 'string' && postData) {
+      lines.push('', postData);
+    } else if (Buffer.isBuffer(postData)) {
+      lines.push('', `<${postData.length} bytes>`);
+    } else if (note) {
+      lines.push('', note);
+    }
+    this._log('debug', lines.join('\n'));
+  }
+
+  /**
+   * Write the response to the debug log - without secrets.
+   *
+   * @param {object} res the response
+   * @param {Buffer} body the response body - null if it is not logged (i.e. a download)
+   */
+  _logResponse(res, body) {
+    if (!this._isDebug()) {
+      return;
+    }
+    const lines = ['========', 'Response', '========', `HTTP ${res.statusCode}`];
+    for (const [name, value] of Object.entries(res.headers || {})) {
+      lines.push(`${name}: ${SENSITIVE_HEADERS.includes(name.toLowerCase()) ? LOG_MASK : value}`);
+    }
+    if (body) {
+      const contentType = String((res.headers || {})['content-type'] || '').toLowerCase();
+      if (!contentType || /json|text|xml|html|x-www-form-urlencoded/.test(contentType)) {
+        lines.push('', body.toString('utf8'));
+      } else {
+        lines.push('', `<${body.length} bytes>`);
+      }
+    }
+    this._log('debug', lines.join('\n'));
+  }
+
+  /**
+   * Do a call and read the whole response.
+   *
+   * @param {boolean} isHttps true for https
+   * @param {string} postData the request body
+   * @param {object} options object containing the request information
+   * @returns {object} with structure { 'statusCode': 200, 'body': Buffer, 'url': '', 'headers': {} }
+   */
+  _doCall(isHttps, postData, options) {
+    // a body without Content-Length is sent chunked - Content Server behind Tomcat rejects such a PUT with status 400
+    this._setContentLength(postData, options);
+    const url = this._prepareRequest(options, isHttps);
 
     return new Promise((resolve, reject) => {
-      const req = https.request(options, (res) => {
-        //let body = "";
-        let body = Buffer.from("");
-        //res.setEncoding('utf8');
+      const req = (isHttps ? https : http).request(options, (res) => {
+        const chunks = [];
         res.on("data", (chunk) => {
-          body = Buffer.concat([body, Buffer.from(chunk)]);
-          //body += chunk;
+          chunks.push(Buffer.from(chunk));
+        });
+        res.on("error", (err) => {
+          reject(this._networkError(err));
+        });
+        res.on("close", () => {
+          if (!res.complete) {
+            const ex = new Error('The connection was closed before the response was complete');
+            ex.code = 'ECONNRESET';
+            reject(ex);
+          }
         });
         res.on("end", () => {
+          const body = Buffer.concat(chunks);
+          this._logResponse(res, body);
           resolve({
             statusCode: res.statusCode,
-            body: body
+            body: body,
+            url: url,
+            headers: res.headers
           });
         });
       });
 
-      req.on("error", (err) => {
-        reject(err);
-      });
-
-      if (this._logger === LogType.DEBUG) {
-        req.on('socket', function (socket) {
-            //let buf = Buffer.from("");
-            //buf = Buffer.concat([buf, Buffer.from("========\nRequest\n========")]);
-            console.log("========\nRequest\n========")
-            if(socket._httpMessage && socket._httpMessage.outputData && socket._httpMessage.outputData.length > 0) {
-              for(let i=0; i<socket._httpMessage.outputData.length; i++) {
-                let d = socket._httpMessage.outputData[i];
-                if(d['data'] && !d['type']) {
-                  //buf = Buffer.concat([buf, Buffer.from(d['data'])]);
-                  console.log(d['data'].toString('utf8'));
-                }
-              }
-            }
-            console.log("========\nResponse\n========");
-            socket.on('data', function (data) {
-              //buf = Buffer.concat([buf, data]);
-              //fs.writeFileSync('/home/fitsch/Downloads/log.txt', buf);
-              console.log(data.toString('utf8'));
-            });
-        });
-      }
+      this._guardRequest(req, options, url, reject);
+      this._logRequest(options, url, postData);
 
       if (postData) {
           req.write(postData);
       }
       req.end();
     });
+  }
+
+  /**
+   * Do HTTPS Call
+   *
+   * @param {string} postData
+   * @param {object} options object containing the request information
+   * @returns {object} with structure { 'statusCode': 200, 'body': Buffer, 'url': '', 'headers': {} }
+   */
+  doCallHttps = (postData, options) => {
+    return this._doCall(true, postData, options);
   }
 
   /**
    * Do HTTP Call
-   * 
-   * @param {string} postData 
+   *
+   * @param {string} postData
    * @param {object} options object containing the request information
-   * @returns {object} with structure { 'statusCode': 200, 'body': 'result string' }
+   * @returns {object} with structure { 'statusCode': 200, 'body': Buffer, 'url': '', 'headers': {} }
    */
   doCallHttp = (postData, options) => {
-    // a body without Content-Length is sent chunked - Content Server behind Tomcat rejects such a PUT with status 400
-    this._setContentLength(postData, options);
+    return this._doCall(false, postData, options);
+  }
+
+  /**
+   * Close the target of a failed download and delete the file: no empty or partial file is left behind.
+   *
+   * @param {Stream} fileStream file stream (write) of the download
+   * @param {string} target the path of the file
+   * @returns {Promise} resolved when the file is gone
+   */
+  _removePartialFile(fileStream, target) {
+    return new Promise((resolve) => {
+      const remove = () => {
+        try {
+          fs.rmSync(target, { force: true });
+        } catch (removeErr) {
+          // the file stays - the error of the download is the one to report
+        }
+        resolve();
+      };
+      if (!fileStream || fileStream.closed) {
+        remove();
+      } else {
+        fileStream.once('close', remove);
+        fileStream.destroy();
+      }
+    });
+  }
+
+  /**
+   * Download the response of a call into a stream.
+   *
+   * @param {boolean} isHttps true for https
+   * @param {Stream} fileStream file stream (write)
+   * @param {object} options object containing the request information
+   * @returns {object} with structure { 'statusCode': 200, 'body': 'file successfully downloaded', 'url': '' }
+   */
+  _doDownload(isHttps, fileStream, options) {
+    const url = this._prepareRequest(options, isHttps);
 
     return new Promise((resolve, reject) => {
-      const req = http.request(options, (res) => {
-        //let body = "";
-        let body = Buffer.from("");
-        //res.setEncoding('utf8');
-        res.on("data", (chunk) => {
-          body = Buffer.concat([body, Buffer.from(chunk)]);
-          //body += chunk;
-        });
-        res.on("end", () => {
-          resolve({
-            statusCode: res.statusCode,
-            body: body
+      let settled = false;
+      let req = null;
+      const fail = (err) => {
+        if (!settled) {
+          settled = true;
+          if (req) {
+            req.destroy();
+          }
+          // close the target - nothing more will be written
+          if (typeof fileStream.destroy === 'function') {
+            fileStream.destroy();
+          }
+          reject(this._connectionError(err, url));
+        }
+      };
+
+      // i.e. the local folder does not exist
+      fileStream.once('error', fail);
+
+      req = (isHttps ? https : http).request(options, (res) => {
+        this._logResponse(res, null);
+        res.on('error', fail);
+        if (res.statusCode === 200) {
+          res.on('close', () => {
+            if (!res.complete) {
+              fail(new Error('The connection was closed before the download was complete'));
+            }
           });
-        });
-      });
-
-      req.on("error", (err) => {
-        reject(err);
-      });
-
-      if (this._logger === LogType.DEBUG) {
-        req.on('socket', function (socket) {
-            //let buf = Buffer.from("");
-            //buf = Buffer.concat([buf, Buffer.from("========\nRequest\n========")]);
-            console.log("========\nRequest\n========")
-            if(socket._httpMessage && socket._httpMessage.outputData && socket._httpMessage.outputData.length > 0) {
-              for(let i=0; i<socket._httpMessage.outputData.length; i++) {
-                let d = socket._httpMessage.outputData[i];
-                if(d['data'] && !d['type']) {
-                  //buf = Buffer.concat([buf, Buffer.from(d['data'])]);
-                  console.log(d['data'].toString('utf8'));
-                }
+          fileStream.once('close', () => {
+            if (!settled) {
+              if (res.complete) {
+                settled = true;
+                resolve({
+                  statusCode: res.statusCode,
+                  body: 'file successfully downloaded',
+                  url: url
+                });
+              } else {
+                fail(new Error('The connection was closed before the download was complete'));
               }
             }
-            console.log("========\nResponse\n========");
-            socket.on('data', function (data) {
-              //buf = Buffer.concat([buf, data]);
-              //fs.writeFileSync('/home/fitsch/Downloads/log.txt', buf);
-              console.log(data.toString('utf8'));
-            });
-        });
-      }
+          });
+          res.pipe(fileStream);
+        } else {
+          // read the error message of the server
+          const chunks = [];
+          res.on('data', (chunk) => {
+            chunks.push(Buffer.from(chunk));
+          });
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8');
+            if (res.statusCode === 401) {
+              fail(new LoginTimeoutException(`statusCode: ${res.statusCode}: ${text}`, res.statusCode, text, url));
+            } else {
+              fail(new CSRestAPIException(`Request Failed With a Status Code: ${res.statusCode}`, res.statusCode, text, url));
+            }
+          });
+        }
+      });
 
-      if (postData) {
-          req.write(postData);
-      }
+      this._guardRequest(req, options, url, fail);
+      this._logRequest(options, url, null);
+
       req.end();
     });
   }
 
   /**
    * Download File to Stream
-   * 
+   *
    * @param {Stream} fileStream file stream (write)
    * @param {object} options object containing the request information
-   * @returns {object} with structure { 'statusCode': 200, 'body': '<filePath>' }
+   * @returns {object} with structure { 'statusCode': 200, 'body': 'file successfully downloaded', 'url': '' }
    */
   doDownloadHttps = (fileStream, options) => {
-    return new Promise((resolve, reject) => {
-      const req = https.request(options, (res) => {
-        if (res.statusCode === 200) {
-          res.pipe(fileStream)
-              .on('error', reject)
-              .once('close', () => resolve({
-            statusCode: res.statusCode,
-            body: 'file successfully downloaded'
-          }));
-        } else {
-          // Consume response data to free up memory
-          res.resume();
-          reject(new Error(`Request Failed With a Status Code: ${res.statusCode}`));
-        }
-      });
-
-      req.on("error", (err) => {
-        reject(err);
-      });
-
-      if (this._logger === LogType.DEBUG) {
-        req.on('socket', function (socket) {
-            console.log("========\nRequest\n========")
-            if(socket._httpMessage && socket._httpMessage.outputData && socket._httpMessage.outputData.length > 0) {
-              for(let i=0; i<socket._httpMessage.outputData.length; i++) {
-                let d = socket._httpMessage.outputData[i];
-                if(d['data'] && !d['type']) {
-                  console.log(d['data'].toString('utf8'));
-                }
-              }
-            }
-            console.log("========\nResponse\n========");
-            socket.on('data', function (data) { console.log(data.toString('utf8')); });
-        });
-      }
-
-      req.end();
-    });
+    return this._doDownload(true, fileStream, options);
   }
 
   /**
    * Download File to Stream
-   * 
+   *
    * @param {Stream} fileStream file stream (write)
    * @param {object} options object containing the request information
-   * @returns {object} with structure { 'statusCode': 200, 'body': '<filePath>' }
+   * @returns {object} with structure { 'statusCode': 200, 'body': 'file successfully downloaded', 'url': '' }
    */
   doDownloadHttp = (fileStream, options) => {
-    return new Promise((resolve, reject) => {
-      const req = http.request(options, (res) => {
-        if (res.statusCode === 200) {
-          res.pipe(fileStream)
-              .on('error', reject)
-              .once('close', () => resolve({
-            statusCode: res.statusCode,
-            body: 'file successfully downloaded'
-          }));
-        } else {
-          // Consume response data to free up memory
-          res.resume();
-          reject(new Error(`Request Failed With a Status Code: ${res.statusCode}`));
-        }
-      });
-
-      req.on("error", (err) => {
-        reject(err);
-      });
-
-      if (this._logger === LogType.DEBUG) {
-        req.on('socket', function (socket) {
-            console.log("========\nRequest\n========")
-            if(socket._httpMessage && socket._httpMessage.outputData && socket._httpMessage.outputData.length > 0) {
-              for(let i=0; i<socket._httpMessage.outputData.length; i++) {
-                let d = socket._httpMessage.outputData[i];
-                if(d['data'] && !d['type']) {
-                  console.log(d['data'].toString('utf8'));
-                }
-              }
-            }
-            console.log("========\nResponse\n========");
-            socket.on('data', function (data) { console.log(data.toString('utf8')); });
-        });
-      }
-
-      req.end();
-    });
+    return this._doDownload(false, fileStream, options);
   }
 
   /**
-   * Upload File from Stream
-   * 
+   * Upload a file from a stream as multipart/form-data.
+   *
+   * @param {boolean} isHttps true for https
    * @param {Stream} fileStream file stream (read)
    * @param {number} fileLength length of file
    * @param {string} fileParamName parameter name of file
    * @param {string} remoteFileName file name in target system
    * @param {string} mimeType mime type of the file i.e. application/octet-stream
    * @param {string} boundary boundary string for multipart upload i.e. --1752596654665
-   * @param {Buffer} additionalFormData 
+   * @param {Buffer} additionalFormData additional formdata
    * @param {object} options object containing the request information
-   * @returns {object} with structure { 'statusCode': 200, 'body': Buffer }
+   * @returns {object} with structure { 'statusCode': 200, 'body': Buffer, 'url': '', 'headers': {} }
    */
-  doUploadHttps = (fileStream, fileLength, fileParamName, remoteFileName, mimeType, boundary, additionalFormData, options) => {
-    // switch off SSL certificate check
-    if (!this._verifySSL) {
-      options['rejectUnauthorized'] = false;
-      options['requestCert'] = true;
-      options['agent'] = false;
-    }
+  _doUpload(isHttps, fileStream, fileLength, fileParamName, remoteFileName, mimeType, boundary, additionalFormData, options) {
+    const url = this._prepareRequest(options, isHttps);
 
     return new Promise((resolve, reject) => {
       const crlf = Buffer.from(`\r\n`);
@@ -348,40 +717,40 @@ class CSRestAPI {
         options['headers']['Content-Length'] = preamble.length + fileLength + postamble.length;
       }
 
-      const req = https.request(options, (res) => {
-        let body = Buffer.from("");
-        //res.setEncoding('utf8');
+      const req = (isHttps ? https : http).request(options, (res) => {
+        const chunks = [];
         res.on("data", (chunk) => {
-          body = Buffer.concat([body, Buffer.from(chunk)]);
-          //body += chunk;
+          chunks.push(Buffer.from(chunk));
+        });
+        res.on("error", (err) => {
+          reject(this._networkError(err));
+        });
+        res.on("close", () => {
+          if (!res.complete) {
+            const ex = new Error('The connection was closed before the response was complete');
+            ex.code = 'ECONNRESET';
+            reject(ex);
+          }
         });
         res.on("end", () => {
+          const body = Buffer.concat(chunks);
+          this._logResponse(res, body);
           resolve({
             statusCode: res.statusCode,
-            body: body
+            body: body,
+            url: url,
+            headers: res.headers
           });
         });
       });
 
-      req.on("error", (err) => {
-        reject(err);
-      });
+      this._guardRequest(req, options, url, reject);
+      this._logRequest(options, url, null, `<multipart/form-data: file "${remoteFileName}" with ${fileLength} bytes>`);
 
-      if (this._logger === LogType.DEBUG) {
-        req.on('socket', function (socket) {
-            console.log("========\nRequest\n========")
-            if(socket._httpMessage && socket._httpMessage.outputData && socket._httpMessage.outputData.length > 0) {
-              for(let i=0; i<socket._httpMessage.outputData.length; i++) {
-                let d = socket._httpMessage.outputData[i];
-                if(d['data'] && !d['type']) {
-                  console.log(d['data'].toString('utf8'));
-                }
-              }
-            }
-            console.log("========\nResponse\n========");
-            socket.on('data', function (data) { console.log(data.toString('utf8')); });
-        });
-      }
+      // i.e. the local file cannot be read
+      fileStream.on('error', (err) => {
+        req.destroy(err);
+      });
 
       // Write preamble
       req.write(preamble);
@@ -396,13 +765,30 @@ class CSRestAPI {
         } else {
           req.end(postamble);
         }
-      });    
+      });
     });
   }
 
   /**
+   * Upload File from Stream
+   *
+   * @param {Stream} fileStream file stream (read)
+   * @param {number} fileLength length of file
+   * @param {string} fileParamName parameter name of file
+   * @param {string} remoteFileName file name in target system
+   * @param {string} mimeType mime type of the file i.e. application/octet-stream
+   * @param {string} boundary boundary string for multipart upload i.e. --1752596654665
+   * @param {Buffer} additionalFormData
+   * @param {object} options object containing the request information
+   * @returns {object} with structure { 'statusCode': 200, 'body': Buffer, 'url': '', 'headers': {} }
+   */
+  doUploadHttps = (fileStream, fileLength, fileParamName, remoteFileName, mimeType, boundary, additionalFormData, options) => {
+    return this._doUpload(true, fileStream, fileLength, fileParamName, remoteFileName, mimeType, boundary, additionalFormData, options);
+  }
+
+  /**
    * Upload File directly from Stream
-   * 
+   *
    * @param {Stream} fileStream file stream (read)
    * @param {number} fileLength length of file
    * @param {string} fileParamName parameter name of file
@@ -411,141 +797,65 @@ class CSRestAPI {
    * @param {string} boundary boundary string for multipart upload i.e. --1752596654665
    * @param {Buffer} additionalFormData addtional formdata
    * @param {object} options object containing the request information
-   * @returns {object} with structure { 'statusCode': 200, 'body': Buffer }
+   * @returns {object} with structure { 'statusCode': 200, 'body': Buffer, 'url': '', 'headers': {} }
    */
   doUploadHttp = (fileStream, fileLength, fileParamName, remoteFileName, mimeType, boundary, additionalFormData, options) => {
-    return new Promise((resolve, reject) => {
-      const crlf = Buffer.from(`\r\n`);
-      const preamble = Buffer.from(
-        `--${boundary}${crlf}` +
-        `Content-Disposition: form-data; name="${fileParamName}"; filename="${remoteFileName}"${crlf}` +
-        `Content-Type: ${mimeType}${crlf}${crlf}`
-      );
-      const postamble = Buffer.from(`${crlf}--${boundary}--${crlf}`);
-
-      if (additionalFormData.length > 0) {
-        options['headers']['Content-Length'] = preamble.length + fileLength + crlf.length + additionalFormData.length;
-      } else {
-        options['headers']['Content-Length'] = preamble.length + fileLength + postamble.length;
-      }
-
-      const req = http.request(options, (res) => {
-        let body = Buffer.from("");
-        //res.setEncoding('utf8');
-        res.on("data", (chunk) => {
-          body = Buffer.concat([body, Buffer.from(chunk)]);
-          //body += chunk;
-        });
-        res.on("end", () => {
-          resolve({
-            statusCode: res.statusCode,
-            body: body
-          });
-        });
-      });
-
-      req.on("error", (err) => {
-        reject(err);
-      });
-
-      if (this._logger === LogType.DEBUG) {
-        req.on('socket', function (socket) {
-            console.log("========\nRequest\n========")
-            if(socket._httpMessage && socket._httpMessage.outputData && socket._httpMessage.outputData.length > 0) {
-              for(let i=0; i<socket._httpMessage.outputData.length; i++) {
-                let d = socket._httpMessage.outputData[i];
-                if(d['data'] && !d['type']) {
-                  console.log(d['data'].toString('utf8'));
-                }
-              }
-            }
-            console.log("========\nResponse\n========");
-            socket.on('data', function (data) { console.log(data.toString('utf8')); });
-        });
-      }
-
-      // Write preamble
-      req.write(preamble);
-
-      // Pipe file stream
-      fileStream.pipe(req, { end: false });
-
-      fileStream.on('end', () => {
-        // Write postamble and end request
-        if (additionalFormData.length > 0) {
-          req.end(crlf + additionalFormData);
-        } else {
-          req.end(postamble);
-        }
-      });    
-    });
+    return this._doUpload(false, fileStream, fileLength, fileParamName, remoteFileName, mimeType, boundary, additionalFormData, options);
   }
 
   /**
    * Do Login - set this._ticket
+   *
+   * If a ticket has been passed with options.ticket no login is done (with LoginType.APIM_OTCS_TICKET the token of the gateway is still fetched).
    */
   doLogin = async() => {
     try {
-      if (this._loginType === LoginType.OTCS_TICKET) {
-        if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
-          console.info('Create OTCSTicket with username and password.');
-        }
-        this._ticket = await this._otcsLogin(this._usr, this._pwd);
-        if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
-          console.info('OTCSTicket created.');
-        }
-      } else if (this._loginType === LoginType.OTDS_TICKET) {
-        if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
-          console.info('Create OTDSTicket with username and password.');
-        }
-        this._ticket = await this._otdsLogin(this._usr, this._pwd);
-        if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
-          console.info('OTDSTicket created.');
-        }
-      } else if (this._loginType === LoginType.OTDS_BEARER) {
-        if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
-          console.info('Create Bearer Token in OTDS with client_id and client_secret.');
-        }
-        this._ticket = await this._otdsToken(this._usr, this._pwd);
-        if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
-          console.info('Bearer Token created.');
-        }
-      } else if (this._loginType === LoginType.APIM_OTCS_TICKET) {
-        if(this._apimEnabled) {
-          if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
-            console.info('Create Azure APIM Token clientId and clientSecret.');
-          }
-          this._apimBearerToken = await this._apimToken(this._apimClientId, this._apimClientSecret);
-          if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
-            console.info('APIM Bearer Token created.');
-          }
-        } else {
-          throw new Error('Please provide all apim* parameters');
-        }
-
-        if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
-          console.info('Create OTCSTicket with username and password.');
-        }
-        this._ticket = await this._otcsLogin(this._usr, this._pwd);
-        if (this._logger === LogType.INFO || this._logger === LogType.DEBUG) {
-          console.info('OTCSTicket created.');
-        }
-      } else {
+      if (!Object.values(LoginType).includes(this._loginType)) {
         throw(new Error('LoginType not supported.'));
       }
 
-      console.info(`XECMLogin successful: ${this._ticket}`);
+      if (this._loginType === LoginType.APIM_OTCS_TICKET) {
+        if(this._apimEnabled) {
+          this._log('info', 'Create Azure APIM Token clientId and clientSecret.');
+          this._apimBearerToken = await this._apimToken(this._apimClientId, this._apimClientSecret);
+          this._log('info', 'APIM Bearer Token created.');
+        } else {
+          throw new Error('Please provide all apim* parameters');
+        }
+      }
+
+      if (this._ticketProvided) {
+        this._log('info', 'Ticket provided - no login.');
+      } else if (this._loginType === LoginType.OTCS_TICKET || this._loginType === LoginType.APIM_OTCS_TICKET) {
+        this._log('info', 'Create OTCSTicket with username and password.');
+        this._ticket = await this._otcsLogin(this._usr, this._pwd);
+        this._log('info', 'OTCSTicket created.');
+      } else if (this._loginType === LoginType.OTDS_TICKET) {
+        this._log('info', 'Create OTDSTicket with username and password.');
+        this._ticket = await this._otdsLogin(this._usr, this._pwd);
+        this._log('info', 'OTDSTicket created.');
+      } else if (this._loginType === LoginType.OTDS_BEARER) {
+        this._log('info', 'Create Bearer Token in OTDS with client_id and client_secret.');
+        this._ticket = await this._otdsToken(this._usr, this._pwd);
+        this._log('info', 'Bearer Token created.');
+      } else if (this._loginType === LoginType.OTDS_CLIENT_TICKET) {
+        this._log('info', 'Create OTDSTicket in OTDS with client_id and client_secret.');
+        this._ticket = await this._otdsToken(this._usr, this._pwd, 'otdsssoticket');
+        this._log('info', 'OTDSTicket created.');
+      }
+
+      this._log('info', 'XECMLogin successful.');
     } catch (err) {
         const errorMessage = `XECMLogin Error during init: ${err.message}`;
-        console.error(errorMessage);
-        throw new Error(errorMessage);
+        this._log('error', errorMessage);
+        throw this._wrapError(errorMessage, err, true);
     }
 
   }
 
   /**
    * Get OTCSTicket
-   * 
+   *
    * @param {string} username credential username
    * @param {string} password credential password
    * @returns {string} OTCSTicket
@@ -563,7 +873,7 @@ class CSRestAPI {
       let reqHeaders = {
             'User-Agent': this._userAgent,
             'Content-Type': 'application/x-www-form-urlencoded',
-            'Content-Length': post_data.length
+            'Content-Length': Buffer.byteLength(post_data)
       };
       if(this._apimEnabled) {
         reqHeaders['Authorization'] = `Bearer ${this._apimBearerToken}`;
@@ -587,12 +897,12 @@ class CSRestAPI {
         const resObj = JSON.parse(res['body'].toString("utf8"));
         otcsticket = resObj['ticket'];
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       error_message = `Login Error on ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-      console.error(error_message);
-      throw new Error(error_message);
+      this._log('error', error_message);
+      throw this._wrapError(error_message, innerErr, true);
     }
     return otcsticket;
   }
@@ -600,7 +910,7 @@ class CSRestAPI {
 
   /**
    * Get OTDSTicket
-   * 
+   *
    * @param {string} username credential username
    * @param {string} password credential password
    * @returns {string} OTCSTicket
@@ -618,7 +928,7 @@ class CSRestAPI {
       let reqHeaders = {
             'User-Agent': this._userAgent,
             'Content-Type': 'application/json;charset=utf-8',
-            'Content-Length': post_data.length
+            'Content-Length': Buffer.byteLength(post_data)
       };
       if(this._apimEnabled) {
         reqHeaders['Authorization'] = `Bearer ${this._apimBearerToken}`;
@@ -642,35 +952,39 @@ class CSRestAPI {
         const resObj = JSON.parse(res['body'].toString("utf8"));
         otdsticket = resObj['ticket'];
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       error_message = `Login Error on ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-      console.error(error_message);
-      throw new Error(error_message);
+      this._log('error', error_message);
+      throw this._wrapError(error_message, innerErr, true);
     }
     return otdsticket;
   }
 
   /**
-   * Get Bearer Token from OTDS
-   * 
+   * Get Bearer Token from OTDS - or with scope 'otdsssoticket' the OTDSTicket of the oAuth2 client
+   *
    * @param {string} clientId client id of the OTDS oAuth2 client
    * @param {string} clientSecret client secret of the OTDS oAuth2 client
-   * @returns {string} Bearer Token
+   * @param {string} scope optional scope of the token: 'otdsssoticket' returns an OTDSTicket instead of a Bearer Token
+   * @returns {string} Bearer Token or OTDSTicket
    */
-  _otdsToken = async(clientId, clientSecret) => {
+  _otdsToken = async(clientId, clientSecret, scope = '') => {
     let error_message = "";
     let bearertoken = "";
     let apiendpoint = "otdsws/oauth2/token";
     try {
       let params = { "grant_type": "client_credentials", "requested_token_type": "urn:ietf:params:oauth:token-type:access_token" };
+      if (scope) {
+        params['scope'] = scope;
+      }
       let post_data = this._getUrlEncodedData(params);
       let reqHeaders = {
             'Authorization': 'Basic ' + Buffer.from(clientId + ':' + clientSecret, "utf-8").toString('base64'),
             'User-Agent': this._userAgent,
             'Content-Type': 'application/x-www-form-urlencoded',
-            'Content-Length': post_data.length
+            'Content-Length': Buffer.byteLength(post_data)
       };
       let options = {
           hostname: this._baseUrlDict['host'],
@@ -691,19 +1005,19 @@ class CSRestAPI {
         const resObj = JSON.parse(res['body'].toString("utf8"));
         bearertoken = resObj['access_token'];
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       error_message = `Login Error on ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-      console.error(error_message);
-      throw new Error(error_message);
+      this._log('error', error_message);
+      throw this._wrapError(error_message, innerErr, true);
     }
     return bearertoken;
   }
 
   /**
    * Get Bearer Token from Azure APIM
-   * 
+   *
    * @param {string} clientId client id of the APIM oAuth2 client
    * @param {string} clientSecret client secret of the APIM oAuth2 client
    * @returns {string} Bearer Token
@@ -711,9 +1025,11 @@ class CSRestAPI {
   _apimToken = async(clientId, clientSecret) => {
     let error_message = "";
     let bearertoken = "";
+    let loginPath = this._apimLoginUrl;
 
     try {
       let urlParts = this._checkUrl(this._apimLoginUrl);
+      loginPath = urlParts['path'];
       let params = { "grant_type": this._apimGrantType, "client_id": this._apimClientId, "client_secret": this._apimClientSecret, "scope": this._apimScope };
       let post_data = this._getUrlEncodedData(params);
       let options = {
@@ -724,12 +1040,12 @@ class CSRestAPI {
           headers: {
             'User-Agent': this._userAgent,
             'Content-Type': 'application/x-www-form-urlencoded',
-            'Content-Length': post_data.length
+            'Content-Length': Buffer.byteLength(post_data)
           }
       };
 
       let res = "";
-      if (this._baseUrlDict['protocol'] === "https") {
+      if (urlParts['protocol'] === "https") {
         res = await this.doCallHttps(post_data, options);
       } else {
         res = await this.doCallHttp(post_data, options);
@@ -739,18 +1055,18 @@ class CSRestAPI {
         const resObj = JSON.parse(res['body'].toString("utf8"));
         bearertoken = resObj['access_token'];
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
-      error_message = `Login Error on ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-      console.error(error_message);
-      throw new Error(error_message);
+      error_message = `Login Error on ${loginPath}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
+      this._log('error', error_message);
+      throw this._wrapError(error_message, innerErr, true);
     }
     return bearertoken;
   }
 
   /**
-   * 
+   *
    * @param {object} req_header header object
    * @returns {object} return changed header object
    */
@@ -763,7 +1079,7 @@ class CSRestAPI {
       if (this._apimEnabled) {
         req_header['Authorization'] = `Bearer ${this._apimBearerToken}`;
       }
-    } else if(this._loginType === LoginType.OTDS_TICKET) {
+    } else if(this._loginType === LoginType.OTDS_TICKET || this._loginType === LoginType.OTDS_CLIENT_TICKET) {
       auth_header = 'OTDSTicket';
       auth_ticket = this._ticket;
       if (this._apimEnabled) {
@@ -821,7 +1137,7 @@ class CSRestAPI {
     if (typeof process !== 'undefined' && typeof process.emitWarning === 'function') {
       process.emitWarning(message, 'DeprecationWarning');
     } else {
-      console.warn(message);
+      this._log('warn', message);
     }
   }
 
@@ -1046,12 +1362,12 @@ class CSRestAPI {
       if (res['statusCode'] === 200) {
         retval = JSON.parse(res['body'].toString("utf8"));
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       error_message = `Error in ping() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-      console.error(error_message);
-      throw new Error(error_message);
+      this._log('error', error_message);
+      throw this._wrapError(error_message, innerErr);
     }
     return retval;
   }
@@ -1068,8 +1384,8 @@ class CSRestAPI {
    * @returns {object} node information with structure: { 'properties': {}, 'categories': [], 'permissions': [], 'classifications': []}
    */
   node_get = async(baseUrlCS, nodeId, filterProperties, loadCategories, loadPermissions, loadClassifications) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_get() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, filterProperties=${filterProperties}, loadCategories=${loadCategories}, loadPermissions=${loadPermissions}, loadClassifications=${loadClassifications}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_get() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, filterProperties=${filterProperties}, loadCategories=${loadCategories}, loadPermissions=${loadPermissions}, loadClassifications=${loadClassifications}`);
     }
 
     let retval = { 'properties': {}, 'categories': [], 'permissions': { 'owner': {}, 'group': {}, 'public': {}, 'custom': [] }, 'classifications': []};
@@ -1167,28 +1483,28 @@ class CSRestAPI {
                 retval['classifications'] = await this.node_classifications_get(baseUrlCS, nodeId, ['data']);
               } catch(itemError) {
                 let error_message = `Error in node_get() while getting classifications -> ${itemError}`;
-                console.error(error_message);
+                this._log('error', error_message);
               }
             }
           }
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_get() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_get() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_get() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -1206,8 +1522,8 @@ class CSRestAPI {
    * @returns {number} the new node id of the uploaded document
    */
   node_create = async(baseUrlCS, parentId, typeId, nodeName, nodeDescription, multiNames, multiDescriptions) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_create() start: baseUrlCS=${baseUrlCS}, parentId=${parentId}, typeId=${typeId}, nodeName=${nodeName}, nodeDescription=${nodeDescription}, multiNames=${JSON.stringify(multiNames)}, multiDescriptions=${JSON.stringify(multiDescriptions)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_create() start: baseUrlCS=${baseUrlCS}, parentId=${parentId}, typeId=${typeId}, nodeName=${nodeName}, nodeDescription=${nodeDescription}, multiNames=${JSON.stringify(multiNames)}, multiDescriptions=${JSON.stringify(multiDescriptions)}`);
     }
 
     let retval = -1;
@@ -1264,22 +1580,22 @@ class CSRestAPI {
           }
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_create() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_create() finished: ${retval}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_create() finished: ${retval}`);
     }
     return retval;
   }
@@ -1298,8 +1614,8 @@ class CSRestAPI {
    * @returns {number} the node id of the updated node
    */
   node_update = async(baseUrlCS, nodeId, newParentId, newName, newDescription, newMultiNames, newMultiDescriptions, newCategoriesWhenMoved) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_update() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, newParentId=${newParentId}, newName=${newName}, newDescription=${newDescription}, newMultiNames=${JSON.stringify(newMultiNames)}, newMultiDescriptions=${JSON.stringify(newMultiDescriptions)}, newCategoriesWhenMoved=${JSON.stringify(newCategoriesWhenMoved)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_update() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, newParentId=${newParentId}, newName=${newName}, newDescription=${newDescription}, newMultiNames=${JSON.stringify(newMultiNames)}, newMultiDescriptions=${JSON.stringify(newMultiDescriptions)}, newCategoriesWhenMoved=${JSON.stringify(newCategoriesWhenMoved)}`);
     }
 
     let retval = -1;
@@ -1374,22 +1690,22 @@ class CSRestAPI {
           }
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_update() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_update() finished: ${retval}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_update() finished: ${retval}`);
     }
     return retval;
   }
@@ -1406,14 +1722,14 @@ class CSRestAPI {
    * @returns {number} the node id of the updated node
    */
   node_update_name = async(baseUrlCS, nodeId, newName, newDescription, newMultiNames, newMultiDescriptions) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_update_name() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, newName=${newName}, newDescription=${newDescription}, newMultiNames=${JSON.stringify(newMultiNames)}, newMultiDescriptions=${JSON.stringify(newMultiDescriptions)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_update_name() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, newName=${newName}, newDescription=${newDescription}, newMultiNames=${JSON.stringify(newMultiNames)}, newMultiDescriptions=${JSON.stringify(newMultiDescriptions)}`);
     }
 
     let retval = this.node_update(baseUrlCS, nodeId, 0, newName, newDescription, newMultiNames, newMultiDescriptions, null);
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_update_name() finished: ${retval}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_update_name() finished: ${retval}`);
     }
     return retval;
   }
@@ -1427,14 +1743,14 @@ class CSRestAPI {
    * @returns {number} the node id of the updated node
    */
   node_move = async(baseUrlCS, nodeId, newParentId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_move() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, newParentId=${newParentId}`)
+    if (this._isDebug()) {
+      this._log('debug', `node_move() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, newParentId=${newParentId}`)
     }
 
     let retval = this.node_update(baseUrlCS, nodeId, newParentId, null, null, null, null, null);
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_move() finished: ${retval}`)
+    if (this._isDebug()) {
+      this._log('debug', `node_move() finished: ${retval}`)
     }
     return retval;
   }
@@ -1449,14 +1765,14 @@ class CSRestAPI {
    */
 
   node_move_and_apply_category = async(baseUrlCS, nodeId, newParentId, newCategoriesWhenMoved) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_move_and_apply_category() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, newParentId=${newParentId}, newCategoriesWhenMoved=${JSON.stringify(newCategoriesWhenMoved)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_move_and_apply_category() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, newParentId=${newParentId}, newCategoriesWhenMoved=${JSON.stringify(newCategoriesWhenMoved)}`);
     }
 
     let retval = this.node_update(baseUrlCS, nodeId, newParentId, null, null, null, null, newCategoriesWhenMoved);
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_move_and_apply_category() finished: ${retval}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_move_and_apply_category() finished: ${retval}`);
     }
     return retval;
   }
@@ -1469,8 +1785,8 @@ class CSRestAPI {
    * @returns {object} the result of the deleted node
    */
   node_delete = async(baseUrlCS, nodeId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_delete() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_delete() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}`);
     }
 
     let retval = {};
@@ -1509,22 +1825,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_delete() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_delete() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_delete() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -1540,8 +1856,8 @@ class CSRestAPI {
    * @returns {object} result of download with structure {'message', 'location'}
    */
   node_download_file = async(baseUrlCS, nodeId, nodeVersion, localFoler, localFileName) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_download_file() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, nodeVersion=${nodeVersion}, localFoler=${localFoler}, localFileName=${localFileName}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_download_file() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, nodeVersion=${nodeVersion}, localFoler=${localFoler}, localFileName=${localFileName}`);
     }
 
     let retval = { 'message': 'ok', 'location': ''};
@@ -1554,6 +1870,8 @@ class CSRestAPI {
     }
     apiendpoint += `/content`;
 
+    let target = '';
+    let fileStream = null;
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -1572,33 +1890,40 @@ class CSRestAPI {
           headers: req_headers
       };
 
+      target = path.join(localFoler, localFileName);
+      fileStream = fs.createWriteStream(target);
+
       let res = "";
       if (baseUrl['protocol'] === "https") {
-        res = await this.doDownloadHttps(fs.createWriteStream(path.join(localFoler, localFileName)), options);
+        res = await this.doDownloadHttps(fileStream, options);
       } else {
-        res = await this.doDownloadHttp(fs.createWriteStream(path.join(localFoler, localFileName)), options);
+        res = await this.doDownloadHttp(fileStream, options);
       }
       if (res['statusCode'] === 200) {
         // fs.writeFileSync(path.join(localFoler, localFileName), res['body']);
         //retval['file_size'] = res['body'].length;
         retval['location'] = path.join(localFoler, localFileName);
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
+      // a failed download leaves no empty or partial file behind
+      if (fileStream) {
+        await this._removePartialFile(fileStream, target);
+      }
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_download_file() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_download_file() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_download_file() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -1612,8 +1937,8 @@ class CSRestAPI {
    * @returns {object} result of download with structure {'message', 'file_size', 'base64' }
    */
   node_download_bytes = async(baseUrlCS, nodeId, nodeVersion) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_download_bytes() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, nodeVersion=${nodeVersion}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_download_bytes() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, nodeVersion=${nodeVersion}`);
     }
 
     let retval = { 'message': 'ok', 'file_size': 0, 'base64': ''};
@@ -1674,22 +1999,22 @@ class CSRestAPI {
         retval['file_size'] = buf.length;
         retval['base64'] = buf.toString('base64');
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_download_bytes() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_download_bytes() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_download_bytes() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -1706,8 +2031,8 @@ class CSRestAPI {
    * @returns {number} the new node id of the uploaded document
    */
   node_upload_file = async(baseUrlCS, parentId, localFolder, localFileName, remoteFileName, categories) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_upload_file() start: baseUrlCS=${baseUrlCS}, parentId=${parentId}, localFolder=${localFolder}, localFileName=${localFileName}, remoteFileName=${remoteFileName}, categories=${JSON.stringify(categories)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_upload_file() start: baseUrlCS=${baseUrlCS}, parentId=${parentId}, localFolder=${localFolder}, localFileName=${localFileName}, remoteFileName=${remoteFileName}, categories=${JSON.stringify(categories)}`);
     }
 
     let retval = -1;
@@ -1717,8 +2042,8 @@ class CSRestAPI {
     }
     try {
       let filePath = path.join(localFolder, localFileName);
-      let contentStream = fs.createReadStream(filePath);
       let contentLength = fs.statSync(filePath).size;
+      let contentStream = fs.createReadStream(filePath);
 
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -1767,22 +2092,22 @@ class CSRestAPI {
           }
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_upload_file() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_upload_file() finished: ${retval}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_upload_file() finished: ${retval}`);
     }
     return retval;
   }
@@ -1798,8 +2123,8 @@ class CSRestAPI {
    * @returns {number} the new node id of the uploaded document
    */
   node_upload_bytes = async(baseUrlCS, parentId, contentBuffer, remoteFileName, categories) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_upload_bytes() start: baseUrlCS=${baseUrlCS}, parentId=${parentId}, contentBuffer=${contentBuffer}, remoteFileName=${remoteFileName}, categories=${JSON.stringify(categories)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_upload_bytes() start: baseUrlCS=${baseUrlCS}, parentId=${parentId}, contentBuffer=${contentBuffer}, remoteFileName=${remoteFileName}, categories=${JSON.stringify(categories)}`);
     }
 
     let retval = -1;
@@ -1859,22 +2184,22 @@ class CSRestAPI {
           }
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_upload_bytes() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_upload_bytes() finished: ${retval}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_upload_bytes() finished: ${retval}`);
     }
     return retval;
   }
@@ -1888,8 +2213,8 @@ class CSRestAPI {
    * @returns {number} the node id of the changed node
    */
   node_category_add = async(baseUrlCS, nodeId, category) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_category_add() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, category=${JSON.stringify(category)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_category_add() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, category=${JSON.stringify(category)}`);
     }
 
     let retval = -1;
@@ -1931,22 +2256,22 @@ class CSRestAPI {
           retval = nodeId;
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_category_add() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_category_add() finished: ${retval}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_category_add() finished: ${retval}`);
     }
     return retval;
   }
@@ -1961,8 +2286,8 @@ class CSRestAPI {
    * @returns {number} the node id of the changed node
    */
   node_category_update = async(baseUrlCS, nodeId, categoryId, category) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_category_update() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, categoryId=${categoryId}, category=${JSON.stringify(category)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_category_update() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, categoryId=${categoryId}, category=${JSON.stringify(category)}`);
     }
 
     let retval = -1;
@@ -2003,22 +2328,22 @@ class CSRestAPI {
           retval = nodeId;
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_category_update() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_category_update() finished: ${retval}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_category_update() finished: ${retval}`);
     }
     return retval;
   }
@@ -2032,8 +2357,8 @@ class CSRestAPI {
    * @returns {number} the node id of the changed node
    */
   node_category_delete = async(baseUrlCS, nodeId, categoryId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_category_delete() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, categoryId=${categoryId}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_category_delete() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, categoryId=${categoryId}`);
     }
 
     let retval = {};
@@ -2072,22 +2397,22 @@ class CSRestAPI {
           retval = nodeId;
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_category_delete() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_category_delete() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_category_delete() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -2101,8 +2426,8 @@ class CSRestAPI {
    * @returns {Array} list of classifications
    */
   node_classifications_get = async(baseUrlCS, nodeId, filterFields) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_classifications_get() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, filterFields=${filterFields}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_classifications_get() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, filterFields=${filterFields}`);
     }
 
     let retval = [];
@@ -2162,22 +2487,22 @@ class CSRestAPI {
           }
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_classifications_get() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_classifications_get() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_classifications_get() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -2192,8 +2517,8 @@ class CSRestAPI {
    * @returns {number} the node id of the changed node
    */
   node_classifications_apply = async(baseUrlCS, nodeId, applyToSubitems, classificationIds) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_classifications_apply() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, applyToSubitems=${applyToSubitems}, classificationIds=${JSON.stringify(classificationIds)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_classifications_apply() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, applyToSubitems=${applyToSubitems}, classificationIds=${JSON.stringify(classificationIds)}`);
     }
 
     let retval = -1;
@@ -2232,22 +2557,22 @@ class CSRestAPI {
       if (res['statusCode'] === 200) {
         retval = nodeId;
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_classifications_apply() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_classifications_apply() finished: ${retval}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_classifications_apply() finished: ${retval}`);
     }
     return retval;
   }
@@ -2260,8 +2585,8 @@ class CSRestAPI {
    * @returns {object} node information with structure: { '<nodeid1>': {}, '<nodeid2>': {}}
    */
   nodes_get_details = async(baseUrlCS, nodeIds) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`nodes_get_details() start: baseUrlCS=${baseUrlCS}, nodeIds=${nodeIds}`);
+    if (this._isDebug()) {
+      this._log('debug', `nodes_get_details() start: baseUrlCS=${baseUrlCS}, nodeIds=${nodeIds}`);
     }
 
     let retval = { };
@@ -2318,22 +2643,22 @@ class CSRestAPI {
         }
 
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in nodes_get_details() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`nodes_get_details() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `nodes_get_details() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -2348,14 +2673,18 @@ class CSRestAPI {
    * @param {boolean} loadPermissions Optionally load permissions of node.
    * @param {boolean} loadClassifications Optionally load classifications of node.
    * @param {number} page The page number to fetch in the results
-   * @returns {object} list of sub nodes with structure: { 'results': [{ 'properties': {}, 'categories': [], 'permissions': [], 'classifications': []}], 'page_total': 0 }
+   * @param {number} limit Optional: the number of sub nodes per page. Not set: 200 - or 20 when categories or permissions are loaded and 10 when classifications are loaded. Content Server limits the page size itself (i.e. to 100): the result tells the page size the server used.
+   * @param {string} sort Optional: the sort order. I.e. 'asc_name', 'desc_name', 'asc_modify_date', 'desc_modify_date'
+   * @param {string} whereName Optional: only sub nodes whose name contains this text
+   * @param {number|Array} whereType Optional: only sub nodes of this type or these types. I.e. 0 (folder), 144 (document) or [0, 144]
+   * @returns {object} list of sub nodes with structure: { 'results': [{ 'properties': {}, 'categories': [], 'permissions': [], 'classifications': []}], 'page_total': 0, 'total_count': 0, 'page': 1, 'limit': 200 }
    */
-  subnodes_get = async(baseUrlCS, nodeId, filterProperties, loadCategories, loadPermissions, loadClassifications, page) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`subnodes_get() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, filterProperties=${filterProperties}, loadCategories=${loadCategories}, loadPermissions=${loadPermissions}, loadClassifications=${loadClassifications}`);
+  subnodes_get = async(baseUrlCS, nodeId, filterProperties, loadCategories, loadPermissions, loadClassifications, page, limit, sort, whereName, whereType) => {
+    if (this._isDebug()) {
+      this._log('debug', `subnodes_get() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, filterProperties=${filterProperties}, loadCategories=${loadCategories}, loadPermissions=${loadPermissions}, loadClassifications=${loadClassifications}, page=${page}, limit=${limit}, sort=${sort}, whereName=${whereName}, whereType=${whereType}`);
     }
 
-    let retval = { 'results': [], 'page_total': 0 };
+    let retval = { 'results': [], 'page_total': 0, 'total_count': 0, 'page': 1, 'limit': 0 };
     let apiendpoint = `api/v2/nodes/${nodeId}/nodes`;
     if (this._apimEnabled) {
       apiendpoint = `v2/nodes/${nodeId}/nodes`;
@@ -2363,7 +2692,7 @@ class CSRestAPI {
     try {
       let baseUrl = this._checkUrl(baseUrlCS);
 
-      let limit = 200;
+      let pageSize = 200;
       let params = {};
       if (filterProperties && filterProperties.length > 0) {
         if (!params.hasOwnProperty('fields')) {
@@ -2379,7 +2708,7 @@ class CSRestAPI {
         }
         let param = 'categories';
         params['fields'].push(param);
-        limit = 20;
+        pageSize = 20;
       }
 
       if (loadPermissions) {
@@ -2393,16 +2722,30 @@ class CSRestAPI {
           params['expand'] = [];
         }
         params['expand'].push('permissions{right_id}');
-        limit = 20;
+        pageSize = 20;
       }
 
       if (loadClassifications) {
-        limit = 10;
+        pageSize = 10;
       }
 
-      params['limit'] = limit;
+      // an own page size replaces the automatic one
+      if (limit && limit > 0) {
+        pageSize = limit;
+      }
+
+      params['limit'] = pageSize;
       if (page && page > 0) {
         params['page'] = page;
+      }
+      if (sort) {
+        params['sort'] = sort;
+      }
+      if (whereName) {
+        params['where_name'] = whereName;
+      }
+      if (whereType !== undefined && whereType !== null && whereType !== '') {
+        params['where_type'] = Array.isArray(whereType) ? whereType : [whereType];
       }
 
       let get_data = this._getUrlEncodedData(params);
@@ -2464,7 +2807,7 @@ class CSRestAPI {
                   line['classifications'] = await this.node_classifications_get(baseUrlCS, item["data"]["properties"]["id"], ['data']);
                 } catch(itemError) {
                   let error_message = `Error in subnodes_get() while getting classifications -> ${item["data"]["properties"]} -> ${itemError}`;
-                  console.error(error_message);
+                  this._log('error', error_message);
                 }
               }
 
@@ -2474,26 +2817,30 @@ class CSRestAPI {
           }
         }
 
-        if (jres['collection'] && jres['collection']['paging'] && jres['collection']['paging']['page_total']) {
-            retval['page_total'] = jres['collection']['paging']['page_total'];
+        const paging = (jres && jres['collection'] && jres['collection']['paging']) ? jres['collection']['paging'] : {};
+        if (paging['page_total']) {
+            retval['page_total'] = paging['page_total'];
         }
+        retval['total_count'] = (paging['total_count'] !== undefined && paging['total_count'] !== null) ? paging['total_count'] : retval['results'].length;
+        retval['page'] = paging['page'] || ((page && page > 0) ? page : 1);
+        retval['limit'] = paging['limit'] || pageSize;
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in subnodes_get() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`subnodes_get() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `subnodes_get() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -2510,8 +2857,8 @@ class CSRestAPI {
    * @returns {Array} list of sub nodes with structure: [{ 'properties': {'id', 'name'}}]
    */
   subnodes_filter = async(baseUrlCS, nodeId, filterName, filterContainerOnly, exactMatch) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`subnodes_filter() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, filterName=${filterName}, filterContainerOnly=${filterContainerOnly}, exactMatch=${exactMatch}`);
+    if (this._isDebug()) {
+      this._log('debug', `subnodes_filter() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, filterName=${filterName}, filterContainerOnly=${filterContainerOnly}, exactMatch=${exactMatch}`);
     }
 
     let retval = [];
@@ -2569,22 +2916,22 @@ class CSRestAPI {
           }
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in subnodes_filter() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`subnodes_filter() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `subnodes_filter() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -2597,8 +2944,8 @@ class CSRestAPI {
    * @returns {object} category definition of category with structure: { 'properties': {'id', 'name', 'type', 'type_name'}, 'forms': []}
    */
   category_definition_get = async(baseUrlCS, nodeId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`category_definition_get() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}`);
+    if (this._isDebug()) {
+      this._log('debug', `category_definition_get() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}`);
     }
 
     let retval = { 'properties': {}, 'forms': []};
@@ -2660,22 +3007,22 @@ class CSRestAPI {
           }
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in category_definition_get() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`category_definition_get() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `category_definition_get() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -2688,8 +3035,8 @@ class CSRestAPI {
    * @returns {Array} specific information of node
    */
   specific_get = async(baseUrlCS, nodeId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`specific_get() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}`);
+    if (this._isDebug()) {
+      this._log('debug', `specific_get() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}`);
     }
 
     let retval = [];
@@ -2743,22 +3090,22 @@ class CSRestAPI {
           }
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in specific_get() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`specific_get() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `specific_get() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -2771,8 +3118,8 @@ class CSRestAPI {
    * @returns {object} dictionaries to map the ids and names of a category attributes with the structure: { 'main_name': '', 'main_id': 0, 'map_names': {}, 'map_ids': {}}
    */
   category_get_mappings = async(baseUrlCS, nodeId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`category_get_mappings() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}`);
+    if (this._isDebug()) {
+      this._log('debug', `category_get_mappings() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}`);
     }
 
     let retval = { 'main_name': '', 'main_id': 0, 'map_names': {}, 'map_ids': {}};
@@ -2816,8 +3163,8 @@ class CSRestAPI {
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`category_get_mappings() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `category_get_mappings() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -2830,8 +3177,8 @@ class CSRestAPI {
    * @returns {Array} all available volumes of Content Server
    */
   volumes_get = async(baseUrlCS) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`volumes_get() start: baseUrlCS=${baseUrlCS}`);
+    if (this._isDebug()) {
+      this._log('debug', `volumes_get() start: baseUrlCS=${baseUrlCS}`);
     }
 
     let retval = [];
@@ -2881,22 +3228,22 @@ class CSRestAPI {
           }
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in volumes_get() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`volumes_get() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `volumes_get() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -2909,8 +3256,8 @@ class CSRestAPI {
    * @returns {object} ID and Name of the last node of the given path
    */
   path_to_id = async(baseUrlCS, csPath) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`path_to_id() start: baseUrlCS=${baseUrlCS}, csPath=${csPath}`);
+    if (this._isDebug()) {
+      this._log('debug', `path_to_id() start: baseUrlCS=${baseUrlCS}, csPath=${csPath}`);
     }
 
     let retval = { };
@@ -2979,8 +3326,8 @@ class CSRestAPI {
       throw new Error(`Error in path_to_id() -> please provide a valid path with the format: i.e. "Content Server Categories:SuccessFactors:OTHCM_WS_Employee_Categories:Personal Information"`);
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`path_to_id() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `path_to_id() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -2993,8 +3340,8 @@ class CSRestAPI {
    * @returns {object} Details of the Member Group
    */
   member_get = async(baseUrlCS, groupId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`member_get() start: baseUrlCS=${baseUrlCS}, groupId=${groupId}`);
+    if (this._isDebug()) {
+      this._log('debug', `member_get() start: baseUrlCS=${baseUrlCS}, groupId=${groupId}`);
     }
 
     let retval = {};
@@ -3037,22 +3384,22 @@ class CSRestAPI {
           retval = jres['data'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in member_get() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`member_get() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `member_get() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -3069,8 +3416,8 @@ class CSRestAPI {
    * @returns {object} found nodes that correspond to the search criteria with structure: { 'results': [{'id', 'name', 'parent_id'}], 'page_total': 0 }
    */
   search = async(baseUrlCS, searchTerm, subType, locationNode, page) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`search() start: baseUrlCS=${baseUrlCS}, searchTerm=${searchTerm}, subType=${subType}, locationNode=${locationNode}, page=${page}`);
+    if (this._isDebug()) {
+      this._log('debug', `search() start: baseUrlCS=${baseUrlCS}, searchTerm=${searchTerm}, subType=${subType}, locationNode=${locationNode}, page=${page}`);
     }
 
     let retval = { 'results': [], 'page_total': 0 };
@@ -3130,22 +3477,22 @@ class CSRestAPI {
           }
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in search() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`search() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `search() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -3159,8 +3506,8 @@ class CSRestAPI {
    * @returns {object} ID, Name of the category and Attribute Key of the attribute_name. I.e. {'category_id': 30643, 'category_name': 'Personal Information', 'attribute_key': '30643_26', 'attribute_name': 'User ID'}
    */
   category_attribute_id_get = async(baseUrlCS, categoryPath, attributeName) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`category_attribute_id_get() start: baseUrlCS=${baseUrlCS}, categoryPath=${categoryPath}, attributeName=${attributeName}`);
+    if (this._isDebug()) {
+      this._log('debug', `category_attribute_id_get() start: baseUrlCS=${baseUrlCS}, categoryPath=${categoryPath}, attributeName=${attributeName}`);
     }
 
     let retval = { };
@@ -3198,8 +3545,8 @@ class CSRestAPI {
       throw new Error(`Error in category_attribute_id_get() -> attribute "${attributeName}" not found in (${catId}) ${categoryPath}.`);
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`category_attribute_id_get() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `category_attribute_id_get() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -3211,8 +3558,8 @@ class CSRestAPI {
    * @returns {Array} all available Smart Document Types of Content Server
    */
   smartdoctypes_get_all = async(baseUrlCS) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctypes_get_all() start: baseUrlCS=${baseUrlCS}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctypes_get_all() start: baseUrlCS=${baseUrlCS}`);
     }
 
     let retval = [];
@@ -3255,22 +3602,22 @@ class CSRestAPI {
           retval = jres['results']['data'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctypes_get_all() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctypes_get_all() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctypes_get_all() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -3283,8 +3630,8 @@ class CSRestAPI {
    * @returns {Array} Rules for the Smart Document Type
    */
   smartdoctypes_rules_get = async(baseUrlCS, smartdoctypeId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctypes_rules_get() start: baseUrlCS=${baseUrlCS}, smartdoctypeId=${smartdoctypeId}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctypes_rules_get() start: baseUrlCS=${baseUrlCS}, smartdoctypeId=${smartdoctypeId}`);
     }
 
     let retval = [];
@@ -3327,22 +3674,22 @@ class CSRestAPI {
           retval = jres['results']['data'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctypes_rules_get() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctypes_rules_get() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctypes_rules_get() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -3355,8 +3702,8 @@ class CSRestAPI {
    * @returns {Array} Get Details of the Smart Document Type Rule
    */
   smartdoctype_rule_detail_get = async(baseUrlCS, ruleId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_detail_get() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_detail_get() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
     }
 
     let retval = [];
@@ -3404,22 +3751,22 @@ class CSRestAPI {
           }
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_detail_get() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_detail_get() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_detail_get() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -3434,8 +3781,8 @@ class CSRestAPI {
    * @returns {number} the ID of the Smart Document Type
    */
   smartdoctype_add = async(baseUrlCS, parentId, classificationId, smartdoctypeName) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_add() start: baseUrlCS=${baseUrlCS}, parentId=${parentId}, classificationId=${classificationId}, smartdoctypeName=${smartdoctypeName}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_add() start: baseUrlCS=${baseUrlCS}, parentId=${parentId}, classificationId=${classificationId}, smartdoctypeName=${smartdoctypeName}`);
     }
 
     let retval = -1;
@@ -3479,22 +3826,22 @@ class CSRestAPI {
           retval = jres['id'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_add() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_add() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_add() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -3509,8 +3856,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'is_othcm_template': True, 'ok': True, 'rule_id': 11, 'statusCode': 200}
    */
   smartdoctype_workspacetemplate_add = async(baseUrlCS, smartdoctypeId, classificationId, workspacetemplateId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_workspacetemplate_add() start: baseUrlCS=${baseUrlCS}, smartdoctypeId=${smartdoctypeId}, classificationId=${classificationId}, workspacetemplateId=${workspacetemplateId}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_workspacetemplate_add() start: baseUrlCS=${baseUrlCS}, smartdoctypeId=${smartdoctypeId}, classificationId=${classificationId}, workspacetemplateId=${workspacetemplateId}`);
     }
 
     let retval = { };
@@ -3554,22 +3901,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_workspacetemplate_add() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_workspacetemplate_add() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_workspacetemplate_add() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -3586,8 +3933,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200, 'updatedAttributeIds': [2], 'updatedAttributeNames': ['Date of Origin']}
    */
   smartdoctype_rule_context_save = async(baseUrlCS, ruleId, basedOnCategoryId, locationId, botAction = 'update', additionalCategoryIds = []) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_context_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, basedOnCategoryId=${basedOnCategoryId}, locationId=${locationId}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_context_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, basedOnCategoryId=${basedOnCategoryId}, locationId=${locationId}`);
     }
 
     let retval = {};
@@ -3633,22 +3980,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_context_save() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_context_save() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_context_save() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -3663,8 +4010,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_mandatory_save = async(baseUrlCS, ruleId, isMandatory, botAction) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_mandatory_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, isMandatory=${isMandatory}, botAction=${botAction}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_mandatory_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, isMandatory=${isMandatory}, botAction=${botAction}`);
     }
 
     let retval = {};
@@ -3708,22 +4055,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_mandatory_save() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_mandatory_save() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_mandatory_save() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -3736,8 +4083,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_mandatory_delete = async(baseUrlCS, ruleId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_mandatory_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_mandatory_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
     }
 
     let retval = {};
@@ -3776,22 +4123,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_mandatory_delete() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_mandatory_delete() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_mandatory_delete() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -3810,8 +4157,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200, 'updatedAttributeIds': [2], 'updatedAttributeNames': ['Date of Origin']}
    */
   smartdoctype_rule_documentexpiration_save = async(baseUrlCS, ruleId, validityRequired, basedOnAttribute, numYears, numMonths, botAction, expirationAttribute = 0) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_documentexpiration_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, validityRequired=${validityRequired}, basedOnAttribute=${basedOnAttribute}, numYears=${numYears}, numMonths=${numMonths}, botAction=${botAction}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_documentexpiration_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, validityRequired=${validityRequired}, basedOnAttribute=${basedOnAttribute}, numYears=${numYears}, numMonths=${numMonths}, botAction=${botAction}`);
     }
 
     let retval = {};
@@ -3856,22 +4203,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_documentexpiration_save() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_documentexpiration_save() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_documentexpiration_save() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -3884,8 +4231,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_documentexpiration_delete = async(baseUrlCS, ruleId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_documentexpiration_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_documentexpiration_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
     }
 
     let retval = {};
@@ -3924,22 +4271,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_mandatory_delete() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_documentexpiration_delete() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_documentexpiration_delete() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -3955,8 +4302,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_generatedocument_save = async(baseUrlCS, ruleId, isDocGen, onlyGenDocsAllowed, botAction) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_generatedocument_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, isDocGen=${isDocGen}, onlyGenDocsAllowed=${onlyGenDocsAllowed}, botAction=${botAction}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_generatedocument_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, isDocGen=${isDocGen}, onlyGenDocsAllowed=${onlyGenDocsAllowed}, botAction=${botAction}`);
     }
 
     let retval = {};
@@ -4000,22 +4347,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_generatedocument_save() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_generatedocument_save() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_generatedocument_save() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -4028,8 +4375,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_generatedocument_delete = async(baseUrlCS, ruleId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_generatedocument_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_generatedocument_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
     }
 
     let retval = {};
@@ -4068,22 +4415,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_generatedocument_delete() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_generatedocument_delete() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_generatedocument_delete() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -4098,8 +4445,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_allowupload_save = async(baseUrlCS, ruleId, members, botAction) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_allowupload_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, members=${members}, botAction=${botAction}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_allowupload_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, members=${members}, botAction=${botAction}`);
     }
 
     let retval = {};
@@ -4154,22 +4501,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_allowupload_save() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_allowupload_save() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_allowupload_save() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -4182,8 +4529,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_allowupload_delete = async(baseUrlCS, ruleId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_allowupload_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_allowupload_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
     }
 
     let retval = {};
@@ -4222,22 +4569,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_allowupload_delete() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_allowupload_delete() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_allowupload_delete() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -4254,8 +4601,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_uploadapproval_save = async(baseUrlCS, ruleId, reviewRequired, workflowId, wfRoles, botAction) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_uploadapproval_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, reviewRequired=${reviewRequired}, workflowId=${workflowId}, wfRoles=${wfRoles}, botAction=${botAction}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_uploadapproval_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, reviewRequired=${reviewRequired}, workflowId=${workflowId}, wfRoles=${wfRoles}, botAction=${botAction}`);
     }
 
     let retval = {};
@@ -4325,22 +4672,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_uploadapproval_save() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_uploadapproval_save() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_uploadapproval_save() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -4353,8 +4700,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_uploadapproval_delete = async(baseUrlCS, ruleId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_uploadapproval_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_uploadapproval_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
     }
 
     let retval = {};
@@ -4393,22 +4740,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_uploadapproval_delete() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_uploadapproval_delete() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_uploadapproval_delete() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -4434,8 +4781,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_reminder_save = async(baseUrlCS, ruleId, isReminder, botAction, priority = 50, activation = 0, activationUnit = 1, assignees = [], escalationEnabled = false, escalation = 0, escalationUnit = 1, escalationWhen = 1, escalationBusinessDay = false, escalationChangeable = false, escalationAssignees = []) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_reminder_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, isReminder=${isReminder}, botAction=${botAction}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_reminder_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, isReminder=${isReminder}, botAction=${botAction}`);
     }
 
     let retval = {};
@@ -4500,22 +4847,22 @@ class CSRestAPI {
         }
 
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_reminder_save() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_reminder_save() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_reminder_save() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -4528,8 +4875,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_reminder_delete = async(baseUrlCS, ruleId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_reminder_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_reminder_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
     }
 
     let retval = {};
@@ -4568,22 +4915,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_reminder_delete() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_reminder_delete() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_reminder_delete() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -4606,8 +4953,8 @@ class CSRestAPI {
   smartdoctype_rule_reviewuploads_save = async(baseUrlCS, ruleId, reviewRequired, reviewText, members, botAction) => {
     this._obsolete('smartdoctype_rule_reviewuploads_save', "The 'Review uploads' bot is replaced by 'Upload with approval' - use smartdoctype_rule_uploadapproval_save().");
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_reviewuploads_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, reviewRequired=${reviewRequired}, reviewText=${reviewText}, members=${members}, botAction=${botAction}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_reviewuploads_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, reviewRequired=${reviewRequired}, reviewText=${reviewText}, members=${members}, botAction=${botAction}`);
     }
 
     let retval = {};
@@ -4662,22 +5009,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_reviewuploads_save() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_reviewuploads_save() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_reviewuploads_save() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -4696,8 +5043,8 @@ class CSRestAPI {
   smartdoctype_rule_reviewuploads_delete = async(baseUrlCS, ruleId) => {
     this._obsolete('smartdoctype_rule_reviewuploads_delete', "The 'Review uploads' bot is replaced by 'Upload with approval' - use smartdoctype_rule_uploadapproval_delete().");
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_reviewuploads_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_reviewuploads_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
     }
 
     let retval = {};
@@ -4736,22 +5083,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_reviewuploads_delete() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_reviewuploads_delete() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_reviewuploads_delete() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -4766,8 +5113,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_allowdelete_save = async(baseUrlCS, ruleId, members, botAction) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_allowdelete_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, members=${members}, botAction=${botAction}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_allowdelete_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, members=${members}, botAction=${botAction}`);
     }
 
     let retval = {};
@@ -4822,22 +5169,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_allowdelete_save() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_allowdelete_save() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_allowdelete_save() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -4850,8 +5197,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_allowdelete_delete = async(baseUrlCS, ruleId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_allowdelete_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_allowdelete_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
     }
 
     let retval = {};
@@ -4890,22 +5237,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_allowdelete_delete() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_allowdelete_delete() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_allowdelete_delete() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -4922,8 +5269,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_deletewithapproval_save = async(baseUrlCS, ruleId, reviewRequired, workflowId, wfRoles, botAction) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_deletewithapproval_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, reviewRequired=${reviewRequired}, workflowId=${workflowId}, wfRoles=${wfRoles}, botAction=${botAction}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_deletewithapproval_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, reviewRequired=${reviewRequired}, workflowId=${workflowId}, wfRoles=${wfRoles}, botAction=${botAction}`);
     }
 
     let retval = {};
@@ -4993,22 +5340,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_deletewithapproval_save() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_deletewithapproval_save() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_deletewithapproval_save() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -5021,8 +5368,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_deletewithapproval_delete = async(baseUrlCS, ruleId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_deletewithapproval_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_deletewithapproval_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}`);
     }
 
     let retval = {};
@@ -5061,22 +5408,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_deletewithapproval_delete() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_deletewithapproval_delete() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_deletewithapproval_delete() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -5093,8 +5440,8 @@ class CSRestAPI {
    * @returns {Array} the forms. I.e. [{'bot_key': 'renamedocument', 'title': 'Rename document', 'data': {'rename_rule_expression': ''}, 'schema': {...}, 'options': {...}}]
    */
   smartdoctype_rule_bot_form_get = async(baseUrlCS, ruleId, botKeys, forCreate) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_bot_form_get() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, botKeys=${botKeys}, forCreate=${forCreate}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_bot_form_get() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, botKeys=${botKeys}, forCreate=${forCreate}`);
     }
 
     let retval = [];
@@ -5145,22 +5492,22 @@ class CSRestAPI {
           }
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_bot_form_get() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_bot_form_get() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_bot_form_get() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -5178,8 +5525,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_bot_save = async(baseUrlCS, ruleId, botKey, data, botAction) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_bot_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, botKey=${botKey}, data=${JSON.stringify(data)}, botAction=${botAction}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_bot_save() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, botKey=${botKey}, data=${JSON.stringify(data)}, botAction=${botAction}`);
     }
 
     let retval = {};
@@ -5224,22 +5571,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_bot_save() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_bot_save() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_bot_save() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -5254,8 +5601,8 @@ class CSRestAPI {
    * @returns {object} the result of the action. I.e. {'ok': True, 'statusCode': 200}
    */
   smartdoctype_rule_bot_delete = async(baseUrlCS, ruleId, botKey) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_bot_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, botKey=${botKey}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_bot_delete() start: baseUrlCS=${baseUrlCS}, ruleId=${ruleId}, botKey=${botKey}`);
     }
 
     let retval = {};
@@ -5294,22 +5641,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in smartdoctype_rule_bot_delete() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`smartdoctype_rule_bot_delete() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `smartdoctype_rule_bot_delete() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -5325,8 +5672,8 @@ class CSRestAPI {
    * @returns {object} found businessworkspaces that correspond to the search criteria with structure: { 'results': [{'id', 'name', 'parent_id'}], 'page_total': 0 }
    */
   businessworkspace_search = async(baseUrlCS, logicalSystem, boType, boId, page) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`businessworkspace_search() start: baseUrlCS=${baseUrlCS}, logicalSystem=${logicalSystem}, boType=${boType}, boId=${boId}, page=${page}`);
+    if (this._isDebug()) {
+      this._log('debug', `businessworkspace_search() start: baseUrlCS=${baseUrlCS}, logicalSystem=${logicalSystem}, boType=${boType}, boId=${boId}, page=${page}`);
     }
 
     let retval = { 'results': [], 'page_total': 0 };
@@ -5380,22 +5727,22 @@ class CSRestAPI {
           }
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in businessworkspace_search() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`businessworkspace_search() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `businessworkspace_search() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -5408,8 +5755,8 @@ class CSRestAPI {
    * @returns {Array} available Smart Document Types of the requested Business Workspace: available Smart Document Types of the requested Business Workspace: [{ 'classification_id': 0, 'classification_name': '', 'classification_description': '', 'category_id': 0, 'location': '', 'document_generation': false, 'required': false, 'template_id': 0 }]
    */
   businessworkspace_smartdoctypes_get = async(baseUrlCS, bwsId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`businessworkspace_smartdoctypes_get() start: baseUrlCS=${baseUrlCS}, bwsId=${bwsId}`);
+    if (this._isDebug()) {
+      this._log('debug', `businessworkspace_smartdoctypes_get() start: baseUrlCS=${baseUrlCS}, bwsId=${bwsId}`);
     }
 
     let retval = [];
@@ -5463,22 +5810,22 @@ class CSRestAPI {
           }
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in businessworkspace_smartdoctypes_get() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`businessworkspace_smartdoctypes_get() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `businessworkspace_smartdoctypes_get() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -5492,8 +5839,8 @@ class CSRestAPI {
    * @returns {Array} form fields of the category definition: [ { data: { category_id: 6002, '6002_2': null }, options: { fields: [Object], form: [Object] }, schema: { properties: [Object], type: 'object' } } ]
    */
   businessworkspace_categorydefinition_for_upload_get = async(baseUrlCS, bwsId, categoryId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`businessworkspace_categorydefinition_for_upload_get() start: baseUrlCS=${baseUrlCS}, bwsId=${bwsId}, categoryId=${categoryId}`);
+    if (this._isDebug()) {
+      this._log('debug', `businessworkspace_categorydefinition_for_upload_get() start: baseUrlCS=${baseUrlCS}, bwsId=${bwsId}, categoryId=${categoryId}`);
     }
 
     let retval = [];
@@ -5536,22 +5883,22 @@ class CSRestAPI {
           retval = jres['forms'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in businessworkspace_categorydefinition_for_upload_get() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`businessworkspace_categorydefinition_for_upload_get() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `businessworkspace_categorydefinition_for_upload_get() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -5576,8 +5923,8 @@ class CSRestAPI {
   businessworkspace_hr_upload_file_depricated = async(baseUrlCS, logicalSystem, boType, boId, localFolder, localFileName, remoteFileName, documentType, dateOfOrigin) => {
     this._obsolete('businessworkspace_hr_upload_file_depricated', 'Use businessworkspace_hr_upload_file() for CS 24.3 and later.');
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`businessworkspace_hr_upload_file_depricated() start: baseUrlCS=${baseUrlCS}, logicalSystem=${logicalSystem}, boType=${boType}, boId=${boId}, localFolder=${localFolder}, localFileName=${localFileName}, remoteFileName=${remoteFileName}, documentType=${documentType}, dateOfOrigin=${dateOfOrigin}`);
+    if (this._isDebug()) {
+      this._log('debug', `businessworkspace_hr_upload_file_depricated() start: baseUrlCS=${baseUrlCS}, logicalSystem=${logicalSystem}, boType=${boType}, boId=${boId}, localFolder=${localFolder}, localFileName=${localFileName}, remoteFileName=${remoteFileName}, documentType=${documentType}, dateOfOrigin=${dateOfOrigin}`);
     }
 
     let retval = -1;
@@ -5587,8 +5934,8 @@ class CSRestAPI {
     }
     try {
       let filePath = path.join(localFolder, localFileName);
-      let contentStream = fs.createReadStream(filePath);
       let contentLength = fs.statSync(filePath).size;
+      let contentStream = fs.createReadStream(filePath);
 
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -5629,22 +5976,22 @@ class CSRestAPI {
           retval = jres['results']['nodeID'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in businessworkspace_hr_upload_file_depricated() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`businessworkspace_hr_upload_file_depricated() finished: ${retval}`);
+    if (this._isDebug()) {
+      this._log('debug', `businessworkspace_hr_upload_file_depricated() finished: ${retval}`);
     }
     return retval;
   }
@@ -5668,8 +6015,8 @@ class CSRestAPI {
   businessworkspace_hr_upload_bytes_depricated = async(baseUrlCS, logicalSystem, boType, boId, contentBuffer, remoteFileName, documentType, dateOfOrigin) => {
     this._obsolete('businessworkspace_hr_upload_bytes_depricated', 'Use businessworkspace_hr_upload_bytes() for CS 24.3 and later.');
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`businessworkspace_hr_upload_bytes_depricated() start: baseUrlCS=${baseUrlCS}, logicalSystem=${logicalSystem}, boType=${boType}, boId=${boId}, contentBuffer=${contentBuffer}, remoteFileName=${remoteFileName}, documentType=${documentType}, dateOfOrigin=${dateOfOrigin}`);
+    if (this._isDebug()) {
+      this._log('debug', `businessworkspace_hr_upload_bytes_depricated() start: baseUrlCS=${baseUrlCS}, logicalSystem=${logicalSystem}, boType=${boType}, boId=${boId}, contentBuffer=${contentBuffer}, remoteFileName=${remoteFileName}, documentType=${documentType}, dateOfOrigin=${dateOfOrigin}`);
     }
 
     let retval = -1;
@@ -5720,22 +6067,22 @@ class CSRestAPI {
           retval = jres['results']['nodeID'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in businessworkspace_hr_upload_bytes_depricated() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`businessworkspace_hr_upload_bytes_depricated() finished: ${retval}`);
+    if (this._isDebug()) {
+      this._log('debug', `businessworkspace_hr_upload_bytes_depricated() finished: ${retval}`);
     }
     return retval;
   }
@@ -5754,8 +6101,8 @@ class CSRestAPI {
    * @returns {number} the new node id of the uploaded document
    */
   businessworkspace_hr_upload_file = async(baseUrlCS, bwsId, localFolder, localFileName, remoteFileName, classificationId, categoryId, category) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`businessworkspace_hr_upload_file() start: baseUrlCS=${baseUrlCS}, bwsId=${bwsId}, localFolder=${localFolder}, localFileName=${localFileName}, remoteFileName=${remoteFileName}, classificationId=${classificationId}, categoryId=${categoryId}, category=${category}`);
+    if (this._isDebug()) {
+      this._log('debug', `businessworkspace_hr_upload_file() start: baseUrlCS=${baseUrlCS}, bwsId=${bwsId}, localFolder=${localFolder}, localFileName=${localFileName}, remoteFileName=${remoteFileName}, classificationId=${classificationId}, categoryId=${categoryId}, category=${category}`);
     }
 
     let retval = -1;
@@ -5765,8 +6112,8 @@ class CSRestAPI {
     }
     try {
       let filePath = path.join(localFolder, localFileName);
-      let contentStream = fs.createReadStream(filePath);
       let contentLength = fs.statSync(filePath).size;
+      let contentStream = fs.createReadStream(filePath);
 
       let baseUrl = this._checkUrl(baseUrlCS);
 
@@ -5841,12 +6188,14 @@ class CSRestAPI {
           if (res['statusCode'] === 200) {
             jres = JSON.parse(res['body'].toString("utf8"));
 
-            if (jres && jres.hasOwnProperty('results') && jres['results'].hasOwnProperty('ok') && jres['results'].hasOwnProperty('errMsg') && jres['results']['ok'] &&  jres['results']['errMsg']) {
-              if (this._logger === LogType.DEBUG) {
-                console.debug(`businessworkspace_hr_upload_file() postupload - successfully applied classification`);
+            if (jres && jres['results']) {
+              if (jres['results']['ok'] && !jres['results']['errMsg']) {
+                if (this._isDebug()) {
+                  this._log('debug', `businessworkspace_hr_upload_file() postupload - successfully applied classification`);
+                }
               } else {
                 let error_message2 = `Error in businessworkspace_hr_upload_file() postupload -> the classification was not applied successfully: ${jres['results']['errMsg']}`;
-                console.error(error_message2);
+                this._log('error', error_message2);
 
                 if (retval > 0) {
                   try {
@@ -5859,7 +6208,7 @@ class CSRestAPI {
                       throw innerErr3;
                     } else {
                       let error_message3 = `Error in businessworkspace_hr_upload_file() postupload - cleanup failed: the file could not deleted from 999 Inbox: ${innerErr3}.`;
-                      console.error(error_message3);
+                      this._log('error', error_message3);
                     }
                   }
                 }
@@ -5867,39 +6216,39 @@ class CSRestAPI {
               }
             }
 
-            if (this._logger === LogType.DEBUG) {
-              console.debug(`businessworkspace_hr_upload_file() postupload finished: ${JSON.stringify(jres)}`);
+            if (this._isDebug()) {
+              this._log('debug', `businessworkspace_hr_upload_file() postupload finished: ${JSON.stringify(jres)}`);
             }
 
             if (this._hasEntries(category)) {
               res = await this.node_category_update(baseUrlCS, retval, categoryId, category);
-              if (this._logger === LogType.DEBUG) {
-                console.debug(`businessworkspace_hr_upload_file() -> node_category_add() finished: ${JSON.stringify(res)}`);
+              if (this._isDebug()) {
+                this._log('debug', `businessworkspace_hr_upload_file() -> node_category_add() finished: ${JSON.stringify(res)}`);
               }
             }
           } else if(res['statusCode'] === 401) {
-            throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+            throw this._httpError(res, true);
           } else {
-            throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+            throw this._httpError(res);
           }
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in businessworkspace_hr_upload_file() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`businessworkspace_hr_upload_file() finished: ${retval}`);
+    if (this._isDebug()) {
+      this._log('debug', `businessworkspace_hr_upload_file() finished: ${retval}`);
     }
     return retval;
   }
@@ -5917,8 +6266,8 @@ class CSRestAPI {
    * @returns {number} the new node id of the uploaded document
    */
   businessworkspace_hr_upload_bytes = async(baseUrlCS, bwsId, contentBuffer, remoteFileName, classificationId, categoryId, category) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`businessworkspace_hr_upload_bytes() start: baseUrlCS=${baseUrlCS}, bwsId=${bwsId}, contentBuffer=${contentBuffer}, remoteFileName=${remoteFileName}, classificationId=${classificationId}, categoryId=${categoryId}, category=${category}`);
+    if (this._isDebug()) {
+      this._log('debug', `businessworkspace_hr_upload_bytes() start: baseUrlCS=${baseUrlCS}, bwsId=${bwsId}, contentBuffer=${contentBuffer}, remoteFileName=${remoteFileName}, classificationId=${classificationId}, categoryId=${categoryId}, category=${category}`);
     }
 
     let retval = -1;
@@ -6003,12 +6352,14 @@ class CSRestAPI {
           if (res['statusCode'] === 200) {
             jres = JSON.parse(res['body'].toString("utf8"));
 
-            if (jres && jres.hasOwnProperty('results') && jres['results'].hasOwnProperty('ok') && jres['results'].hasOwnProperty('errMsg') && jres['results']['ok'] &&  jres['results']['errMsg']) {
-              if (this._logger === LogType.DEBUG) {
-                console.debug(`businessworkspace_hr_upload_bytes() postupload - successfully applied classification`);
+            if (jres && jres['results']) {
+              if (jres['results']['ok'] && !jres['results']['errMsg']) {
+                if (this._isDebug()) {
+                  this._log('debug', `businessworkspace_hr_upload_bytes() postupload - successfully applied classification`);
+                }
               } else {
                 let error_message2 = `Error in businessworkspace_hr_upload_bytes() postupload -> the classification was not applied successfully: ${jres['results']['errMsg']}`;
-                console.error(error_message2);
+                this._log('error', error_message2);
 
                 if (retval > 0) {
                   try {
@@ -6021,7 +6372,7 @@ class CSRestAPI {
                       throw innerErr3;
                     } else {
                       let error_message3 = `Error in businessworkspace_hr_upload_bytes() postupload - cleanup failed: the file could not deleted from 999 Inbox: ${innerErr3}.`;
-                      console.error(error_message3);
+                      this._log('error', error_message3);
                     }
                   }
                 }
@@ -6029,39 +6380,39 @@ class CSRestAPI {
               }
             }
 
-            if (this._logger === LogType.DEBUG) {
-              console.debug(`businessworkspace_hr_upload_bytes() postupload finished: ${JSON.stringify(jres)}`);
+            if (this._isDebug()) {
+              this._log('debug', `businessworkspace_hr_upload_bytes() postupload finished: ${JSON.stringify(jres)}`);
             }
 
             if (this._hasEntries(category)) {
               res = await this.node_category_update(baseUrlCS, retval, categoryId, category);
-              if (this._logger === LogType.DEBUG) {
-                console.debug(`businessworkspace_hr_upload_file() -> node_category_add() finished: ${JSON.stringify(res)}`);
+              if (this._isDebug()) {
+                this._log('debug', `businessworkspace_hr_upload_file() -> node_category_add() finished: ${JSON.stringify(res)}`);
               }
             }
           } else if(res['statusCode'] === 401) {
-            throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+            throw this._httpError(res, true);
           } else {
-            throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+            throw this._httpError(res);
           }
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in businessworkspace_hr_upload_bytes() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`businessworkspace_hr_upload_bytes() finished: ${retval}`);
+    if (this._isDebug()) {
+      this._log('debug', `businessworkspace_hr_upload_bytes() finished: ${retval}`);
     }
     return retval;
   }
@@ -6092,8 +6443,8 @@ class CSRestAPI {
    * @returns {number} the Node ID which is updated.
    */
   node_permissions_owner_apply = async(baseUrlCS, nodeId, newPerms) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_owner_apply() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, newPerms=${JSON.stringify(newPerms)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_owner_apply() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, newPerms=${JSON.stringify(newPerms)}`);
     }
 
     let retval = {};
@@ -6135,22 +6486,22 @@ class CSRestAPI {
           retval = nodeId;
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_permissions_owner_apply() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_owner_apply() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_owner_apply() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -6163,8 +6514,8 @@ class CSRestAPI {
    * @returns {number} the Node ID which is updated.
    */
   node_permissions_owner_delete = async(baseUrlCS, nodeId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_owner_delete() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_owner_delete() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}`);
     }
 
     let retval = {};
@@ -6203,22 +6554,22 @@ class CSRestAPI {
           retval = nodeId;
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_permissions_owner_delete() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_owner_delete() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_owner_delete() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -6249,8 +6600,8 @@ class CSRestAPI {
    * @returns {number} the Node ID which is updated.
    */
   node_permissions_group_apply = async(baseUrlCS, nodeId, newPerms) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_group_apply() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, newPerms=${JSON.stringify(newPerms)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_group_apply() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, newPerms=${JSON.stringify(newPerms)}`);
     }
 
     let retval = {};
@@ -6292,22 +6643,22 @@ class CSRestAPI {
           retval = nodeId;
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_permissions_group_apply() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_group_apply() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_group_apply() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -6320,8 +6671,8 @@ class CSRestAPI {
    * @returns {number} the Node ID which is updated.
    */
   node_permissions_group_delete = async(baseUrlCS, nodeId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_group_delete() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_group_delete() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}`);
     }
 
     let retval = {};
@@ -6360,22 +6711,22 @@ class CSRestAPI {
           retval = nodeId;
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_permissions_group_delete() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_group_delete() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_group_delete() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -6406,8 +6757,8 @@ class CSRestAPI {
    * @returns {number} the Node ID which is updated.
    */
   node_permissions_public_apply = async(baseUrlCS, nodeId, newPerms) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_public_apply() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, newPerms=${JSON.stringify(newPerms)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_public_apply() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, newPerms=${JSON.stringify(newPerms)}`);
     }
 
     let retval = {};
@@ -6449,22 +6800,22 @@ class CSRestAPI {
           retval = nodeId;
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_permissions_public_apply() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_public_apply() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_public_apply() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -6477,8 +6828,8 @@ class CSRestAPI {
    * @returns {number} the Node ID which is updated.
    */
   node_permissions_public_delete = async(baseUrlCS, nodeId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_public_delete() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_public_delete() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}`);
     }
 
     let retval = {};
@@ -6517,22 +6868,22 @@ class CSRestAPI {
           retval = nodeId;
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_permissions_public_delete() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_public_delete() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_public_delete() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -6563,8 +6914,8 @@ class CSRestAPI {
    * @returns {number} the Node ID which is updated.
    */
   node_permissions_custom_apply = async(baseUrlCS, nodeId, newPerms) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_custom_apply() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, newPerms=${JSON.stringify(newPerms)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_custom_apply() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, newPerms=${JSON.stringify(newPerms)}`);
     }
 
     let retval = {};
@@ -6606,22 +6957,22 @@ class CSRestAPI {
           retval = nodeId;
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_permissions_custom_apply() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_custom_apply() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_custom_apply() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -6652,8 +7003,8 @@ class CSRestAPI {
    * @returns {number} the Node ID which is updated.
    */
   node_permissions_custom_update = async(baseUrlCS, nodeId, rightId, newPerms) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_custom_update() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, rightId=${rightId}, newPerms=${JSON.stringify(newPerms)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_custom_update() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, rightId=${rightId}, newPerms=${JSON.stringify(newPerms)}`);
     }
 
     let retval = {};
@@ -6695,22 +7046,22 @@ class CSRestAPI {
           retval = nodeId;
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_permissions_custom_update() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_custom_update() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_custom_update() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -6724,8 +7075,8 @@ class CSRestAPI {
    * @returns {number} the Node ID which is updated.
    */
   node_permissions_custom_delete = async(baseUrlCS, nodeId, rightId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_custom_delete() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, rightId=${rightId}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_custom_delete() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, rightId=${rightId}`);
     }
 
     let retval = {};
@@ -6764,22 +7115,22 @@ class CSRestAPI {
           retval = nodeId;
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in node_permissions_custom_delete() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`node_permissions_custom_delete() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `node_permissions_custom_delete() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -6793,8 +7144,8 @@ class CSRestAPI {
    * @returns {string} the Result of the WebReport
    */
   webreport_nickname_call = async(baseUrlCS, nickname, params) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`webreport_nickname_call() start: baseUrlCS=${baseUrlCS}, nickname=${nickname}, params=${JSON.stringify(params)}`);
+    if (this._isDebug()) {
+      this._log('debug', `webreport_nickname_call() start: baseUrlCS=${baseUrlCS}, nickname=${nickname}, params=${JSON.stringify(params)}`);
     }
 
     let retval = "";
@@ -6836,22 +7187,22 @@ class CSRestAPI {
       if (res['statusCode'] === 200) {
         retval = res['body'].toString("utf8");
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in webreport_nickname_call() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`webreport_nickname_call() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `webreport_nickname_call() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -6865,8 +7216,8 @@ class CSRestAPI {
    * @returns {string} the Result of the WebReport
    */
   webreport_nodeid_call = async(baseUrlCS, nodeId, params) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`webreport_nodeid_call() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, params=${JSON.stringify(params)}`);
+    if (this._isDebug()) {
+      this._log('debug', `webreport_nodeid_call() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, params=${JSON.stringify(params)}`);
     }
 
     let retval = "";
@@ -6908,22 +7259,22 @@ class CSRestAPI {
       if (res['statusCode'] === 200) {
         retval = res['body'].toString("utf8");
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in webreport_nodeid_call() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`webreport_nodeid_call() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `webreport_nodeid_call() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -6937,8 +7288,8 @@ class CSRestAPI {
    * @returns {Array} available workflows
    */
   workflows_document_get_available = async(baseUrlCS, parentId, documentId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`workflows_document_get_available() start: baseUrlCS=${baseUrlCS}, parentId=${parentId}, documentId=${documentId}`);
+    if (this._isDebug()) {
+      this._log('debug', `workflows_document_get_available() start: baseUrlCS=${baseUrlCS}, parentId=${parentId}, documentId=${documentId}`);
     }
 
     let retval = [];
@@ -6981,22 +7332,22 @@ class CSRestAPI {
           retval = jres['results']['data'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in workflows_document_get_available() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`workflows_document_get_available() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `workflows_document_get_available() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -7010,8 +7361,8 @@ class CSRestAPI {
    * @returns {object} Result of the draftprocess creation. I.e. { "draftprocess_id": 134043, "workflow_type": "1_1" }
    */
   workflows_document_draft_create = async(baseUrlCS, workflowId, documentIds) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`workflows_document_draft_create() start: baseUrlCS=${baseUrlCS}, workflowId=${workflowId}, documentIds=${documentIds}`);
+    if (this._isDebug()) {
+      this._log('debug', `workflows_document_draft_create() start: baseUrlCS=${baseUrlCS}, workflowId=${workflowId}, documentIds=${documentIds}`);
     }
 
     let retval = { };
@@ -7056,22 +7407,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in workflows_document_draft_create() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`workflows_document_draft_create() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `workflows_document_draft_create() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -7084,8 +7435,8 @@ class CSRestAPI {
    * @returns {object} Result of the form information of the draftprocess. I.e. { 'data': {...}, 'forms': [...] }
    */
   workflows_document_draft_form_get = async(baseUrlCS, draftId) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`workflows_document_draft_form_get() start: baseUrlCS=${baseUrlCS}, draftId=${draftId}`);
+    if (this._isDebug()) {
+      this._log('debug', `workflows_document_draft_form_get() start: baseUrlCS=${baseUrlCS}, draftId=${draftId}`);
     }
 
     let retval = { };
@@ -7124,22 +7475,22 @@ class CSRestAPI {
       if (res['statusCode'] === 200) {
         retval = JSON.parse(res['body'].toString('utf8'));
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in workflows_document_draft_form_get() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`workflows_document_draft_form_get() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `workflows_document_draft_form_get() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -7153,8 +7504,8 @@ class CSRestAPI {
    * @returns {object} Result of the draftprocess initiation. I.e. {'custom_message': None, 'process_id': 134687, 'WorkID': None, 'WRID': None}
    */
   workflows_document_draft_initiate = async(baseUrlCS, draftId, comment) => {
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`workflows_document_draft_initiate() start: baseUrlCS=${baseUrlCS}, draftId=${draftId}, comment=${comment}`);
+    if (this._isDebug()) {
+      this._log('debug', `workflows_document_draft_initiate() start: baseUrlCS=${baseUrlCS}, draftId=${draftId}, comment=${comment}`);
     }
 
     let retval = { };
@@ -7198,22 +7549,22 @@ class CSRestAPI {
           retval = jres['results'];
         }
       } else if(res['statusCode'] === 401) {
-        throw new LoginTimeoutException(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res, true);
       } else {
-        throw new Error(`statusCode: ${res['statusCode']}: ${res['body'].toString('utf8')}`);
+        throw this._httpError(res);
       }
     } catch(innerErr) {
       if (innerErr instanceof LoginTimeoutException) {
         throw innerErr;
       } else {
         let error_message = `Error in workflows_document_draft_initiate() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
-        console.error(error_message);
-        throw new Error(error_message);
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
       }
     }
 
-    if (this._logger === LogType.DEBUG) {
-      console.debug(`workflows_document_draft_initiate() finished: ${JSON.stringify(retval)}`);
+    if (this._isDebug()) {
+      this._log('debug', `workflows_document_draft_initiate() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
   }
@@ -7223,5 +7574,6 @@ module.exports = {
   CSRestAPI,
   LoginType,
   LogType,
+  CSRestAPIException,
   LoginTimeoutException
 };
