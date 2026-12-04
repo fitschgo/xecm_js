@@ -18,6 +18,54 @@ const CLIENT_TICKET = 'OTDS-client-ticket-0123456789*';
 const BEARER = 'bearer-token-0123456789.abcdef';
 const CONTENT = Buffer.from('content of the document äöü', 'utf8');
 
+// ---- pages of the classic UI as Content Server writes them - reduced to what surrounds the result of a LiveReport
+function lrPage(title, content) {
+  return '<!DOCTYPE html>\n<HTML lang="en">\n<HEAD>\n<TITLE>' + title + '</TITLE>\n'
+    + '<SCRIPT>var x = "<TR CLASS=\\"reportColumnHeader\\"><TH>&nbsp;no&nbsp;</TH></TR>"; function goReturn() { history.back(); }</SCRIPT>\n'
+    + '<STYLE>.reportColumnHeader { color: red; }</STYLE>\n</HEAD>\n<BODY>\n'
+    + '<TABLE CLASS="pageBody tightTable"><TR><TD>\n<TABLE CLASS="mastheadTable"><TR><TD STYLE="width: 100%;"></TD></TR></TABLE>\n'
+    + '<h1 ID="page-title-text">LiveReport:&nbsp;' + title + '</h1>\n' + content
+    + '\n<footer role="contentinfo"><a href="/otcs/cs.exe?func=personal.settings&objAction=x">Accessibility</a></footer>\n</TD></TR></TABLE>\n</BODY>\n</HTML>';
+}
+const RETURN_ROW = '<TR>\n<TD STYLE="height: 20px;" CLASS="tabForeground" COLSPAN="100">\n<INPUT CLASS="saveButton" TYPE="BUTTON" ONCLICK="goReturn();" VALUE="Return">\n\n</TD>\n</TR>\n'
+  + '<TR CLASS="horizontalCellDivider">\n<TD CLASS="featuredItemBG" COLSPAN="100"><IMG HEIGHT="1" alt="" SRC="/img/spacer.gif" WIDTH="2" border="0"></TD>\n</TR>\n';
+// 26.2 and later: the header cells are <TH>
+const LR_RESULT = lrPage('My LiveReport', '<TABLE style="border:0;border-collapse:separate;border-spacing:1px;">\n' + RETURN_ROW
+  + '<TR CLASS="reportColumnHeader">\n'
+  + '<TH CLASS="cs-valign-bottom" tabindex="0" ALIGN="RIGHT">&nbsp;dataid&nbsp;</TH>\n'
+  + '<TH CLASS="cs-valign-bottom" tabindex="0" ALIGN="LEFT">&nbsp;name&nbsp;</TH>\n'
+  + '<TH CLASS="cs-valign-bottom" tabindex="0" ALIGN="CENTER">&nbsp;modified&nbsp;</TH>\n'
+  + '<TH CLASS="cs-valign-bottom" tabindex="0" ALIGN="LEFT">&nbsp;name&nbsp;</TH>\n'
+  + '</TR>\n'
+  + '<TR BGCOLOR="#FFFFFF">\n<TD ALIGN="RIGHT" NOWRAP tabindex="0">&nbsp;2000&nbsp;</TD>\n<TD ALIGN="LEFT" NOWRAP tabindex="0">&nbsp;M&uuml;ller &amp; Söhne &lt;b&gt;x&lt;/b&gt;&nbsp;</TD>\n'
+  + '<TD ALIGN="CENTER" NOWRAP tabindex="0">&nbsp;12/04/2026&nbsp;</TD>\n<TD ALIGN="LEFT" NOWRAP tabindex="0">&nbsp;?&nbsp;</TD>\n</TR>\n'
+  + '<TR BGCOLOR="#EEEEEE">\n<TD ALIGN="RIGHT" NOWRAP tabindex="0">&nbsp;-17&nbsp;</TD>\n<TD ALIGN="LEFT" NOWRAP tabindex="0">&nbsp; two  spaces &nbsp;</TD>\n'
+  + '<TD ALIGN="CENTER" NOWRAP tabindex="0">&nbsp;?&nbsp;</TD>\n<TD ALIGN="LEFT" NOWRAP tabindex="0">&nbsp;&nbsp;</TD>\n</TR>\n'
+  + '<TR BGCOLOR="#FFFFFF">\n<TD ALIGN="RIGHT" NOWRAP tabindex="0">&nbsp;90071992547409931&nbsp;</TD>\n<TD ALIGN="LEFT" NOWRAP tabindex="0">&nbsp;big&nbsp;</TD>\n'
+  + '<TD ALIGN="CENTER" NOWRAP tabindex="0">&nbsp;?&nbsp;</TD>\n<TD ALIGN="LEFT" NOWRAP tabindex="0">&nbsp;&#228;&#x20AC;&nbsp;</TD>\n</TR>\n'
+  + '</TABLE>');
+// up to 25.4: the header cells are <TD> - here with the notice of the record limit
+const LR_RESULT_OLD = lrPage('Old LiveReport', '<TABLE  style="border:0;border-collapse:separate;border-spacing:1px;">\n'
+  + '<TR>\n<TD STYLE="height: 20px;" CLASS="tabForeground">\n<INPUT CLASS="saveButton" TYPE="BUTTON" ONCLICK="goReturn();" VALUE="Return">\n</TD>\n'
+  + '<TD STYLE="height: 20px;" CLASS="tabForeground" COLSPAN="100">\n&nbsp;Record limit of 2 was reached: results truncated.\n</TD>\n</TR>\n'
+  + '<TR CLASS="horizontalCellDivider">\n<TD CLASS="featuredItemBG" COLSPAN="100"><IMG HEIGHT="1" alt="" SRC="/img/spacer.gif" WIDTH="2" border="0"></TD>\n</TR>\n'
+  + '<TR CLASS="reportColumnHeader">\n<TD CLASS="cs-valign-bottom" ALIGN="RIGHT">&nbsp;ID&nbsp;</TD>\n<TD CLASS="cs-valign-bottom" ALIGN="LEFT">&nbsp;Name&nbsp;</TD>\n</TR>\n'
+  + '<TR BGCOLOR="#FFFFFF">\n<TD ALIGN="RIGHT" NOWRAP>&nbsp;1&nbsp;</TD>\n<TD ALIGN="LEFT" NOWRAP>&nbsp;one&nbsp;</TD>\n</TR>\n'
+  + '<TR BGCOLOR="#FFFFFF">\n<TD ALIGN="RIGHT" NOWRAP>&nbsp;2&nbsp;</TD>\n<TD ALIGN="LEFT" NOWRAP>&nbsp;two&nbsp;</TD>\n</TR>\n'
+  + '</TABLE>');
+const LR_NO_ROWS = lrPage('Empty LiveReport', '<TR>\n<TD STYLE="height: 20px;" CLASS="tabForeground" COLSPAN="100">\n'
+  + '<INPUT CLASS="saveButton" TYPE="BUTTON" ONCLICK="goReturn();" VALUE="Return">\n&nbsp;No results found\n</TD>\n</TR>');
+const LR_PROMPTS = lrPage('LiveReport with inputs', '<FORM NAME="ReportPrompts" ACTION="/otcs/cs.exe">\n<INPUT TYPE="hidden" NAME="func" VALUE="ll">\n'
+  + '<INPUT TYPE="hidden" NAME="objId" VALUE="5003">\n<INPUT TYPE="hidden" NAME="objAction" VALUE="runReport">\n<INPUT TYPE="hidden" NAME="nextURL" VALUE="">\n<TABLE>\n'
+  + '<TR>\n<TD CLASS="label nowrap">&nbsp;Subtype</TD>\n<TD COLSPAN="5"><INPUT CLASS="valueEditable" TYPE="text" SIZE="40" NAME="inputLabel1" VALUE="" MAXLENGTH="255"></TD>\n</TR>\n'
+  + '<TR>\n<TD CLASS="label nowrap">&nbsp;Max ID</TD>\n<TD COLSPAN="5"><INPUT CLASS="valueEditable" TYPE="text" SIZE="40" NAME="maxid" VALUE="" MAXLENGTH="255"></TD>\n</TR>\n'
+  + '</TABLE>\n<INPUT CLASS="saveButton" type="submit" value="Update">\n</FORM>');
+const LR_ERROR = '<!DOCTYPE html>\n<HTML>\n<HEAD><TITLE>Error</TITLE></HEAD>\n<BODY>\n<main tabindex="0">\n<div class="cs-form-container cs-form-message-container">\n<div>\n'
+  + '<div class="cs-form-line-text cs-form-message cs-form-message-error" title="Error" id="errMsg" >\n<p>\nError: Error processing request.\n</p>\n'
+  + '<p>\nError executing query. Refer to the Content Server logs for more detail.\n</p>\n<p>\nRequest ID: 6a5df131\n</p>\n</div>\n</div>\n</div>\n</MAIN>\n</BODY>\n</HTML>';
+const LR_OTHER_DISPLAY = lrPage('Bar chart', '<TABLE class="basicTable" WIDTH="100%" ID="report-run">\n<TR CLASS="browseListHeader"><TD>Type</TD><TD>Name</TD></TR>\n</TABLE>');
+const GATEWAY_TOKEN = 'gateway-token-0123456789.abcdef';
+
 /**
  * The stand-in for Content Server and OTDS. Every request is kept in `requests`.
  */
@@ -52,7 +100,34 @@ function startServer() {
         return json(200, { ticket: OTDS_TICKET });
       }
 
+      // ---- an API gateway: it knows its token call and nothing of the classic UI
+      if (p === '/gateway/token/' || p === '/gateway/token') return json(200, { access_token: GATEWAY_TOKEN, token_type: 'Bearer' });
+      if (p.startsWith('/gateway/')) return json(404, { statusCode: 404, message: 'Resource not found' });
+
+      // ---- Content Server, classic UI: only the CGI itself answers, with the cookie LLCookie
+      if (url.searchParams.get('func') === 'll') {
+        const page = (status, text, headers) => {
+          res.writeHead(status, Object.assign({ 'Content-Type': 'text/html;charset=UTF-8', 'Content-Length': Buffer.byteLength(text) }, headers || {}));
+          res.end(text);
+        };
+        if (p !== '/otcs/cs.exe') return json(404, { error: 'not found in the test server: ' + p });
+        if (req.headers['cookie'] !== 'LLCookie=' + TICKET) return page(302, '<html>redirect</html>', { Location: 'http://127.0.0.1/otdsws/login?RFA=1%3Ahttp' });
+        const node = url.searchParams.get('objId');
+        if (node === '5001') return page(200, LR_RESULT);
+        if (node === '5002') return page(200, LR_RESULT_OLD);
+        if (node === '5003') return page(200, (url.searchParams.has('inputLabel1') && url.searchParams.has('maxid')) ? LR_RESULT_OLD : LR_PROMPTS);
+        if (node === '5004') return page(200, LR_NO_ROWS);
+        if (node === '5006') return page(200, LR_OTHER_DISPLAY);
+        return page(200, LR_ERROR);
+      }
+
       // ---- Content Server
+      if (p === '/otcs/cs.exe/api/v1/auth' && req.method === 'GET') {                // a session of OTDS: Content Server returns its OTCSTicket in the header
+        if (req.headers['otdsticket'] !== OTDS_TICKET) return json(401, { error: 'Authentication Required.' });
+        const text = JSON.stringify({ data: { name: 'myuser' } });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(text), 'OTCSTicket': TICKET });
+        return res.end(text);
+      }
       if (p === '/otcs/cs.exe/api/v1/auth' && req.method === 'POST') {
         const form = new URLSearchParams(body);
         if (form.get('password') !== PASSWORD) return json(401, { error: 'Invalid username/password specified.' });
@@ -108,6 +183,11 @@ function startServer() {
         return json(200, { results: { data: { properties: { id: parseInt(m[1]), name: 'node ' + m[1], type: 144, type_name: 'Document' } } } });
       }
       if (p === '/otcs/cs.exe/api/v2/businessworkspace/preview') return json(200, { results: { docNodeId: 5555 } });
+      if (p === '/otcs/cs.exe/api/v1/serverinfo') return json(200, { mobile: {}, server: { version: '26.4.0' }, sessions: {}, viewer: {} });
+      if (p === '/otcs/cs.exe/api/v2/echo') {
+        return json(200, { method: req.method, query: url.search, contentType: req.headers['content-type'] || '', length: req.headers['content-length'] || '', body: body, referer: req.headers['referer'] || '' });
+      }
+      if (p === '/otcs/cs.exe/api/v2/denied') return json(403, { error: 'You do not have permission.' });
       m = p.match(/^\/otcs\/cs\.exe\/api\/v2\/businessworkspace\/(\d+)\/postupload$/);
       if (m) {
         if (m[1] === '91') return json(200, { results: { ok: false, errMsg: 'classification missing' } });
@@ -671,5 +751,181 @@ test('hr upload: the result of postupload decides, whatever the log level is', a
       return true;
     });
     assert.ok(srv.requests.slice(before).some((r) => r.method === 'DELETE' && r.path === '/otcs/cs.exe/api/v2/nodes/5555'), 'the uploaded document is removed again');
+  }
+});
+
+// ------------------------------------------------------------------------------------------- server_info and the generic calls
+
+test('server_info: returns the information of the server', async () => {
+  const api = await loggedIn();
+  const before = srv.requests.length;
+  const res = await api.server_info(srv.cs);
+  assert.equal(res.server.version, '26.4.0');
+  const call = srv.requests[before];
+  assert.equal(call.path, '/otcs/cs.exe/api/v1/serverinfo');
+  assert.equal(call.headers['otcsticket'], TICKET);
+});
+
+test('generic calls: call_get, call_post_form_url_encoded, call_post_form_data, call_put and call_delete', async () => {
+  const api = await loggedIn();
+  const echo = srv.cs + '/api/v2/echo';
+
+  let res = JSON.parse(await api.call_get(echo, { fields: ['properties{id,name}', 'versions'], where_name: 'a b&c' }, { Referer: srv.cs + '/app' }));
+  assert.equal(res.method, 'GET');
+  assert.equal(res.query, '?fields=properties%7Bid%2Cname%7D&fields=versions&where_name=a%20b%26c');
+  assert.equal(res.referer, srv.cs + '/app');
+  res = JSON.parse(await api.call_get(echo + '?a=1', { b: 2 }));
+  assert.equal(res.query, '?a=1&b=2');
+  res = JSON.parse(await api.call_get(echo));
+  assert.equal(res.query, '');
+
+  res = JSON.parse(await api.call_post_form_url_encoded(echo, { body: JSON.stringify({ name: 'äöü & more' }) }));
+  assert.equal(res.method, 'POST');
+  assert.equal(res.contentType, 'application/x-www-form-urlencoded');
+  assert.equal(new URLSearchParams(res.body).get('body'), '{"name":"äöü & more"}');
+
+  res = JSON.parse(await api.call_put(echo, { body: JSON.stringify({ description: 'new' }) }));
+  assert.equal(res.method, 'PUT');
+  assert.ok(parseInt(res.length) > 0, 'a PUT is sent with Content-Length');
+  assert.equal(new URLSearchParams(res.body).get('body'), '{"description":"new"}');
+
+  res = JSON.parse(await api.call_post_form_data(echo, { type: 144, name: 'a.txt' }, [{ param: 'file', filename: 'a.txt', mimetype: 'text/plain', data: Buffer.from('content äöü', 'utf8') }]));
+  assert.match(res.contentType, /^multipart\/form-data; boundary=/);
+  assert.match(res.body, /name="file"; filename="a\.txt"/);
+  assert.match(res.body, /content äöü/);
+  assert.match(res.body, /name="name"\r\n\r\na\.txt/);
+
+  res = JSON.parse(await api.call_delete(echo));
+  assert.equal(res.method, 'DELETE');
+
+  const calls = srv.requests.filter((c) => c.path === '/otcs/cs.exe/api/v2/echo');
+  assert.ok(calls.every((c) => c.headers['otcsticket'] === TICKET), 'every call is authenticated');
+});
+
+test('generic calls: a refused call is a CSRestAPIException with status, 401 a LoginTimeoutException', async () => {
+  const api = await loggedIn();
+  await assert.rejects(api.call_get(srv.cs + '/api/v2/denied'), (err) => {
+    assert.ok(err instanceof xecm.CSRestAPIException && !(err instanceof xecm.LoginTimeoutException));
+    assert.equal(err.statusCode, 403);
+    assert.match(err.responseText, /You do not have permission/);
+    assert.match(err.message, /Error in call_get\(\)/);
+    return true;
+  });
+  await assert.rejects(api.call_delete(srv.cs + '/api/v2/nodes/401/content'), (err) => err instanceof xecm.LoginTimeoutException && err.statusCode === 401);
+  await assert.rejects(api.call_get('ftp://somewhere/x'), /Must be http or https/);
+});
+
+// ------------------------------------------------------------------------------------------- LiveReport
+
+test('livereport_run: the result is returned like the one of an endpoint', async () => {
+  const api = await loggedIn();
+  const before = srv.requests.length;
+  const res = await api.livereport_run(srv.cs + '/', 5001);
+  assert.equal(res.node_id, 5001);
+  assert.equal(res.title, 'My LiveReport');
+  assert.deepEqual(res.columns, ['dataid', 'name', 'modified', 'name_2']);
+  assert.deepEqual(res.data, [
+    { dataid: 2000, name: 'Müller & Söhne <b>x</b>', modified: '12/04/2026', name_2: '?' },
+    { dataid: -17, name: ' two  spaces ', modified: null, name_2: '' },
+    { dataid: '90071992547409931', name: 'big', modified: null, name_2: 'ä€' }]);
+  assert.deepEqual([res.count, res.truncated, res.message], [3, false, '']);
+
+  // the classic URL with the cookie and without nexturl
+  const call = srv.requests[before];
+  assert.equal(call.path, '/otcs/cs.exe');
+  assert.deepEqual(Object.fromEntries(call.query), { func: 'll', objId: '5001', objAction: 'RunReport' });
+  assert.equal(call.headers['cookie'], 'LLCookie=' + TICKET);
+});
+
+test('livereport_run: page of older versions and the record limit', async () => {
+  const res = await (await loggedIn()).livereport_run(srv.cs, 5002);
+  assert.deepEqual(res.columns, ['ID', 'Name']);
+  assert.deepEqual(res.data, [{ ID: 1, Name: 'one' }, { ID: 2, Name: 'two' }]);
+  assert.equal(res.truncated, true);
+  assert.equal(res.message, 'Record limit of 2 was reached: results truncated.');
+});
+
+test('livereport_run: inputs by name and by position, missing inputs are named', async () => {
+  const api = await loggedIn();
+  let before = srv.requests.length;
+  await api.livereport_run(srv.cs, 5003, { inputLabel1: 144, maxid: 'a b&c' });
+  assert.deepEqual(Object.fromEntries(srv.requests[before].query), { func: 'll', objId: '5003', objAction: 'RunReport', inputLabel1: '144', maxid: 'a b&c' });
+
+  before = srv.requests.length;
+  await assert.rejects(api.livereport_run(srv.cs, 5003, [144, 3000]), (err) => {              // the second input has its own name in this LiveReport
+    assert.ok(err instanceof xecm.CSRestAPIException && !(err instanceof xecm.LoginTimeoutException));
+    assert.equal(err.statusCode, 200);
+    assert.match(err.message, /needs input values - inputLabel1 \(Subtype\), maxid \(Max ID\)/);
+    return true;
+  });
+  assert.equal(srv.requests[before].query.get('inputLabel2'), '3000');
+  await assert.rejects(api.livereport_run(srv.cs, 5003), /needs input values/);
+  await assert.rejects(api.livereport_run(srv.cs, 5001, 'inputLabel1=1'), /must be an object or an array/);
+});
+
+test('livereport_run: no rows, the error page and another display type', async () => {
+  const api = await loggedIn();
+  const res = await api.livereport_run(srv.cs, 5004);
+  assert.deepEqual([res.columns, res.data, res.count, res.truncated, res.message], [[], [], 0, false, 'No results found']);
+
+  await assert.rejects(api.livereport_run(srv.cs, 5005), (err) => {
+    assert.ok(err instanceof xecm.CSRestAPIException);
+    assert.equal(err.statusCode, 200);
+    assert.match(err.message, /Error executing query\. Refer to the Content Server logs for more detail\./);
+    assert.match(err.url, /\/otcs\/cs\.exe$/);
+    return true;
+  });
+  await assert.rejects(api.livereport_run(srv.cs, 5006), /Auto LiveReport/);
+});
+
+test('livereport_run: a ticket which is not accepted is a LoginTimeoutException', async () => {
+  const api = new xecm.CSRestAPI(xecm.LoginType.OTCS_TICKET, srv.cs, '', '', true, quiet, '', '', '', '', '', { ticket: 'expired-ticket' });
+  await assert.rejects(api.livereport_run(srv.cs, 5001), (err) => err instanceof xecm.LoginTimeoutException && err.statusCode === 302);
+});
+
+test('livereport_run: a login with OTDSTicket fetches the OTCSTicket first', async () => {
+  const api = new xecm.CSRestAPI(xecm.LoginType.OTDS_TICKET, srv.ds, 'myuser@partition', PASSWORD, true, quiet);
+  await api.doLogin();
+  const before = srv.requests.length;
+  const res = await api.livereport_run(srv.cs, 5001);
+  assert.equal(res.count, 3);
+  const calls = srv.requests.slice(before);
+  assert.deepEqual(calls.map((c) => c.path), ['/otcs/cs.exe/api/v1/auth', '/otcs/cs.exe']);
+  assert.equal(calls[0].headers['otdsticket'], OTDS_TICKET);
+  assert.equal(calls[1].headers['cookie'], 'LLCookie=' + TICKET);
+});
+
+test('livereport_run: behind a gateway and with a wrong base URL the error explains the classic URL', async () => {
+  const gateway = `http://127.0.0.1:${srv.port}/gateway`;
+  const api = new xecm.CSRestAPI(xecm.LoginType.APIM_OTCS_TICKET, srv.cs, '', '', true, quiet, gateway + '/token', 'client_credentials', 'gw-client', 'gw-S3cret-value', 'api://unit/.default', { ticket: TICKET });
+  await api.doLogin();
+  const before = srv.requests.length;
+  await assert.rejects(api.livereport_run(gateway + '/cs', 5001), (err) => {
+    assert.ok(err instanceof xecm.CSRestAPIException);
+    assert.equal(err.statusCode, 404);
+    assert.match(err.message, /classic URL/);
+    assert.match(err.message, /API gateway/);
+    assert.match(err.message, /not with the REST API path/);
+    return true;
+  });
+  const call = srv.requests.slice(before).find((c) => c.path === '/gateway/cs');
+  assert.equal(call.headers['authorization'], 'Bearer ' + GATEWAY_TOKEN);
+
+  await assert.rejects((await loggedIn()).livereport_run(`http://127.0.0.1:${srv.port}/somewhere`, 5001), (err) => {
+    assert.match(err.message, /classic URL/);
+    assert.doesNotMatch(err.message, /API gateway/);
+    return true;
+  });
+});
+
+test('livereport_run: no secret in the log', async () => {
+  const logger = memoryLogger();
+  const api = new xecm.CSRestAPI(xecm.LoginType.OTDS_TICKET, srv.ds, 'myuser@partition', PASSWORD, true, logger);
+  await api.doLogin();
+  await api.livereport_run(srv.cs, 5001);
+  const text = JSON.stringify(logger);
+  assert.match(text, /livereport_run\(\) finished/);
+  for (const secret of [TICKET, OTDS_TICKET, PASSWORD]) {
+    assert.ok(!text.includes(secret), 'secret in the log');
   }
 });

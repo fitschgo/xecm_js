@@ -30,6 +30,176 @@ const MASK_FIELD_FORM = new RegExp('\\b(password|client_secret|ticket|otcsticket
 const MASK_AUTH_SCHEME = new RegExp('\\b(Bearer|Basic)[ \\t]+[A-Za-z0-9._~+/=-]+', 'g');
 const MASK_INLINE = new RegExp('\\b(otcsticket|otdsticket|llcookie)(\\s*[:=]\\s*)(["\']?)[^\\s"\',;&}]+\\3', 'gi');
 
+// named HTML entities which are decoded in the text of a LiveReport page - Content Server writes its pages in UTF-8 and escapes < > & " '
+const HTML_ENTITIES = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', copy: '©', reg: '®', euro: '€',
+  auml: 'ä', ouml: 'ö', uuml: 'ü', Auml: 'Ä', Ouml: 'Ö', Uuml: 'Ü', szlig: 'ß',
+  eacute: 'é', egrave: 'è', agrave: 'à', ccedil: 'ç', ndash: '–', mdash: '—', hellip: '…'
+};
+
+/**
+ * Decode the HTML entities of a text.
+ *
+ * @param {string} text the text with entities
+ * @returns {string} the decoded text
+ */
+function htmlUnescape(text) {
+  return text.replace(/&(#x[0-9a-f]+|#[0-9]+|[a-z][a-z0-9]*);/gi, (all, name) => {
+    if (name[0] === '#') {
+      const code = (name[1] === 'x' || name[1] === 'X') ? parseInt(name.substring(2), 16) : parseInt(name.substring(1), 10);
+      if (Number.isNaN(code) || code > 0x10ffff) {
+        return all;
+      }
+      return String.fromCodePoint(code);
+    }
+    if (Object.prototype.hasOwnProperty.call(HTML_ENTITIES, name)) {
+      return HTML_ENTITIES[name];
+    }
+    const lower = name.toLowerCase();
+    return ['amp', 'lt', 'gt', 'quot', 'apos', 'nbsp'].includes(lower) ? HTML_ENTITIES[lower] : all;
+  });
+}
+
+/**
+ * Get the text of a table cell of the LiveReport page: without tags, without the padding (&nbsp;) and with decoded entities.
+ *
+ * @param {string} fragment the HTML between <TD ...> and </TD>
+ * @returns {string} the text of the cell
+ */
+function livereportCellText(fragment) {
+  let text = fragment.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+  // Content Server pads every value with one &nbsp; on both sides
+  if (text.substring(0, 6).toLowerCase() === '&nbsp;') {
+    text = text.substring(6);
+  }
+  if (text.length >= 6 && text.substring(text.length - 6).toLowerCase() === '&nbsp;') {
+    text = text.substring(0, text.length - 6);
+  }
+  return htmlUnescape(text);
+}
+
+/**
+ * Get the readable text of an HTML fragment of the LiveReport page - on one line.
+ *
+ * @param {string} fragment the HTML fragment
+ * @returns {string} the text
+ */
+function livereportPlainText(fragment) {
+  return htmlUnescape(fragment.replace(/<[^>]+>/g, ' ')).replace(/ /g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Read the result page of a LiveReport (classic UI, display type 'Auto LiveReport').
+ *
+ * @param {string} page the HTML page returned by <cs>?func=ll&objId=<id>&objAction=RunReport
+ * @returns {object} { kind: 'result', title, columns, data, count, truncated, message } or
+ *                   { kind: 'error', message } - Content Server answered with its error page or
+ *                   { kind: 'inputs', inputs: [{ name, prompt }] } - the LiveReport asks for input values or
+ *                   { kind: 'login' } - the login page or
+ *                   { kind: 'unknown', title } - no result table, i.e. another display type than 'Auto LiveReport'
+ */
+function livereportParse(page) {
+  const body = page.replace(/<(script|style)\b[\s\S]*?<\/\1\s*>/gi, '');
+  let m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(page);
+  const title = m ? livereportPlainText(m[1]) : '';
+
+  // error page of Content Server: HTTP 200, the message is in the element with the id errMsg
+  m = /<div[^>]*\bid="errMsg"[^>]*>([\s\S]*?)<\/div>/i.exec(body);
+  if (m) {
+    const parts = Array.from(m[1].matchAll(/<p[^>]*>([\s\S]*?)<\/p>/gi), (x) => livereportPlainText(x[1])).filter((x) => x);
+    return { kind: 'error', message: parts.length > 0 ? parts.join(' ') : livereportPlainText(m[1]) };
+  }
+
+  const header = /<tr[^>]*\bclass="reportColumnHeader"[^>]*>([\s\S]*?)<\/tr>/i.exec(body);
+  if (header) {
+    // header cells are <TH> since 26.2 and <TD> before
+    const columns = Array.from(header[1].matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]\s*>/gi), (x) => livereportCellText(x[1]));
+
+    // unique keys for the rows: a second column with the same name gets the suffix _2
+    const keys = [];
+    for (const column of columns) {
+      let key = column;
+      let n = 1;
+      while (keys.includes(key)) {
+        n++;
+        key = `${column}_${n}`;
+      }
+      keys.push(key);
+    }
+
+    const headerEnd = header.index + header[0].length;
+    const end = /<\/table\s*>/i.exec(body.substring(headerEnd));
+    const rowsHtml = end ? body.substring(headerEnd, headerEnd + end.index) : body.substring(headerEnd);
+
+    const data = [];
+    for (const row of rowsHtml.matchAll(/<tr\b[^>]*\bbgcolor=[^>]*>([\s\S]*?)<\/tr\s*>/gi)) {
+      const values = [];
+      for (const cell of row[1].matchAll(/<td\b([^>]*)>([\s\S]*?)<\/td\s*>/gi)) {
+        let value = livereportCellText(cell[2]);
+        const alignMatch = /\balign="?([a-z]+)/i.exec(cell[1]);
+        const align = alignMatch ? alignMatch[1].toUpperCase() : '';
+        if (align === 'RIGHT' && /^-?\d+$/.test(value) && Number.isSafeInteger(Number(value))) {
+          // Content Server aligns integer values to the right - a number which is too big for a Number stays a string
+          value = Number(value);
+        } else if (align === 'CENTER' && value === '?') {
+          // a value which is not defined (NULL) is shown as ? and centered - a string is aligned to the left
+          value = null;
+        }
+        values.push(value);
+      }
+      const record = {};
+      keys.forEach((key, i) => {
+        record[key] = i < values.length ? values[i] : null;
+      });
+      data.push(record);
+    }
+
+    // the notice in front of the header - i.e. 'Record limit of 100 was reached: results truncated.'
+    let message = '';
+    const tableStart = Math.max(body.toLowerCase().lastIndexOf('<table', header.index), 0);
+    for (const cell of body.substring(tableStart, header.index).matchAll(/<td\b[^>]*\bclass="tabForeground"[^>]*>([\s\S]*?)<\/td\s*>/gi)) {
+      const text = livereportPlainText(cell[1]);
+      if (text) {
+        message = text;
+      }
+    }
+    return { kind: 'result', title: title, columns: keys, data: data, count: data.length, truncated: message !== '', message: message };
+  }
+
+  // the LiveReport asks for its input values
+  m = /<form[^>]*\bname="ReportPrompts"[^>]*>([\s\S]*?)<\/form\s*>/i.exec(body);
+  if (m) {
+    const inputs = [];
+    for (const row of m[1].matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr\s*>/gi)) {
+      const name = /<(?:input|select|textarea)\b[^>]*\bname="([^"]+)"/i.exec(row[1]);
+      if (!name) {
+        continue;
+      }
+      const prompt = /<td[^>]*\bclass="label[^"]*"[^>]*>([\s\S]*?)<\/td\s*>/i.exec(row[1]);
+      inputs.push({ name: name[1], prompt: prompt ? livereportPlainText(prompt[1]) : '' });
+    }
+    if (inputs.length === 0) {
+      for (const field of m[1].matchAll(/<input\b(?![^>]*\btype="hidden")[^>]*\bname="([^"]+)"/gi)) {
+        inputs.push({ name: field[1], prompt: '' });
+      }
+    }
+    return { kind: 'inputs', inputs: inputs };
+  }
+
+  // no rows: the button 'Return' followed by the notice - i.e. 'No results found'
+  for (const cell of body.matchAll(/<td\b[^>]*\bclass="tabForeground"[^>]*>([\s\S]*?)<\/td\s*>/gi)) {
+    if (cell[1].toLowerCase().includes('goreturn')) {
+      return { kind: 'result', title: title, columns: [], data: [], count: 0, truncated: false, message: livereportPlainText(cell[1]) };
+    }
+  }
+
+  if (/name="?LoginForm|otdsws\/login|func=ll\.login|name="?otds_username/i.test(body)) {
+    return { kind: 'login' };
+  }
+
+  return { kind: 'unknown', title: title };
+}
+
 /**
  * Error of a REST API call.
  *
@@ -7567,6 +7737,344 @@ class CSRestAPI {
       this._log('debug', `workflows_document_draft_initiate() finished: ${JSON.stringify(retval)}`);
     }
     return retval;
+  }
+
+  /**
+   * Do a call of a complete URL with the authentication of this instance and return the response.
+   *
+   * @param {string} functionName the name of the calling function - for the error message
+   * @param {string} method GET, POST, PUT or DELETE
+   * @param {string} apiUrl the complete URL to be called
+   * @param {string|Buffer} postData the request body or null
+   * @param {object} headers the HTTP headers of the call - the authentication is added
+   * @returns {object} with structure { 'statusCode': 200, 'body': Buffer, 'url': '', 'headers': {} }
+   */
+  async _callUrl(functionName, method, apiUrl, postData, headers) {
+    let url;
+    try {
+      url = new URL(apiUrl);
+    } catch (innerErr) {
+      throw new Error(`Error in ${functionName}(): malformed URL ${apiUrl}`);
+    }
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      throw new Error(`Error in ${functionName}(): protocol used in URL is not supported. Must be http or https: ${apiUrl}`);
+    }
+    const isHttps = url.protocol === 'https:';
+
+    let req_headers = Object.assign({ 'User-Agent': this._userAgent }, headers || {});
+    req_headers = this._addAuthHeader(req_headers);
+
+    const options = {
+        hostname: url.hostname,
+        port: url.port ? parseInt(url.port) : (isHttps ? 443 : 80),
+        path: url.pathname + url.search,
+        method: method,
+        headers: req_headers
+    };
+
+    try {
+      const res = isHttps ? await this.doCallHttps(postData, options) : await this.doCallHttp(postData, options);
+      if (res['statusCode'] < 400) {
+        return res;
+      } else if (res['statusCode'] === 401) {
+        throw this._httpError(res, true);
+      } else {
+        throw this._httpError(res);
+      }
+    } catch(innerErr) {
+      if (innerErr instanceof LoginTimeoutException) {
+        throw innerErr;
+      } else {
+        const error_message = `Error in ${functionName}() ${url.pathname}: ${innerErr.message}`;
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
+      }
+    }
+  }
+
+  /**
+   * Generic Call Content Server API with GET method. Use it if a function for an endpoint is missing in this library.
+   *
+   * @param {string} apiUrl The complete URL to be called. I.e. http://content-server/otcs/cs.exe/api/v2/nodes/2000
+   * @param {object} params URL parameters as object (optional). I.e. { 'fields': ['properties{id,name}'] } -> ?fields=properties%7Bid%2Cname%7D
+   * @param {object} headers Additional HTTP headers (optional). I.e. { 'Referer': 'http://content-server/otcs/cs.exe/app' }
+   * @returns {string} JSON result of API call
+   */
+  call_get = async(apiUrl, params, headers) => {
+    let url = apiUrl;
+    if (params && Object.keys(params).length > 0) {
+      url += (url.includes('?') ? '&' : '?') + this._getUrlEncodedData(params);
+    }
+    const res = await this._callUrl('call_get', 'GET', url, null, headers);
+    return res['body'].toString("utf8");
+  }
+
+  /**
+   * Generic Call Content Server API with POST method using Content-Type application/x-www-form-urlencoded.
+   *
+   * @param {string} apiUrl The complete URL to be called. I.e. http://content-server/otcs/cs.exe/api/v2/nodes
+   * @param {object} params The form fields. I.e. { 'body': JSON.stringify({ 'type': 0, 'parent_id': 2000, 'name': 'New Folder' }) }
+   * @returns {string} JSON result of API call
+   */
+  call_post_form_url_encoded = async(apiUrl, params) => {
+    const post_data = this._getUrlEncodedData(params || {});
+    const res = await this._callUrl('call_post_form_url_encoded', 'POST', apiUrl, post_data, { 'Content-Type': 'application/x-www-form-urlencoded' });
+    return res['body'].toString("utf8");
+  }
+
+  /**
+   * Generic Call Content Server API with POST method using Content-Type multipart/form-data.
+   *
+   * @param {string} apiUrl The complete URL to be called. I.e. http://content-server/otcs/cs.exe/api/v1/nodes
+   * @param {object} params The form fields. I.e. { 'body': JSON.stringify({ 'type': 144, 'parent_id': 2000, 'name': 'test.txt' }) }
+   * @param {Array} files The files to upload (optional). I.e. [{ 'param': 'file', 'filename': 'test.txt', 'mimetype': 'text/plain', 'data': Buffer.from('content') }]
+   * @returns {string} JSON result of API call
+   */
+  call_post_form_data = async(apiUrl, params, files) => {
+    const post_data = this._getFormData(params || {}, files || []);
+    const body = post_data['formdata'] ? post_data['formdata'] : Buffer.from('', 'utf8');
+    const res = await this._callUrl('call_post_form_data', 'POST', apiUrl, body, { 'Content-Type': 'multipart/form-data; boundary=' + post_data['boundary'] });
+    return res['body'].toString("utf8");
+  }
+
+  /**
+   * Generic Call Content Server API with PUT method using Content-Type application/x-www-form-urlencoded.
+   *
+   * @param {string} apiUrl The complete URL to be called. I.e. http://content-server/otcs/cs.exe/api/v2/nodes/1234
+   * @param {object} params The form fields. I.e. { 'body': JSON.stringify({ 'name': 'New Name' }) }
+   * @returns {string} JSON result of API call
+   */
+  call_put = async(apiUrl, params) => {
+    const post_data = this._getUrlEncodedData(params || {});
+    const res = await this._callUrl('call_put', 'PUT', apiUrl, post_data, { 'Content-Type': 'application/x-www-form-urlencoded' });
+    return res['body'].toString("utf8");
+  }
+
+  /**
+   * Generic Call Content Server API with DELETE method.
+   *
+   * @param {string} apiUrl The complete URL to be called. I.e. http://content-server/otcs/cs.exe/api/v2/nodes/1234
+   * @returns {string} JSON result of API call
+   */
+  call_delete = async(apiUrl) => {
+    const res = await this._callUrl('call_delete', 'DELETE', apiUrl, null, {});
+    return res['body'].toString("utf8");
+  }
+
+  /**
+   * Get Server Information and Configuration.
+   *
+   * @param {string} baseUrlCS The URL to be called. I.e. http://content-server/otcs/cs.exe
+   * @returns {object} information about server: { 'mobile': {}, 'server': {}, 'sessions': {}, 'smartUIConfig': {}, 'viewer': {}}
+   */
+  server_info = async(baseUrlCS) => {
+    if (this._isDebug()) {
+      this._log('debug', `server_info() start: baseUrlCS=${baseUrlCS}`);
+    }
+
+    let retval = {};
+    let apiendpoint = "api/v1/serverinfo";
+    if (this._apimEnabled) {
+      apiendpoint = "v1/serverinfo";
+    }
+    try {
+      let baseUrl = this._checkUrl(baseUrlCS);
+      let req_headers = {
+            'User-Agent': this._userAgent,
+            'Content-Type': 'application/json'
+      };
+
+      req_headers = this._addAuthHeader(req_headers);
+
+      let options = {
+          hostname: baseUrl['host'],
+          port: baseUrl['port'],
+          path: baseUrl['path'] + apiendpoint,
+          method: 'GET',
+          headers: req_headers
+      };
+
+      let res = "";
+      if (baseUrl['protocol'] === "https") {
+        res = await this.doCallHttps(null, options);
+      } else {
+        res = await this.doCallHttp(null, options);
+      }
+
+      if (res['statusCode'] === 200) {
+        retval = JSON.parse(res['body'].toString("utf8"));
+      } else if(res['statusCode'] === 401) {
+        throw this._httpError(res, true);
+      } else {
+        throw this._httpError(res);
+      }
+    } catch(innerErr) {
+      if (innerErr instanceof LoginTimeoutException) {
+        throw innerErr;
+      } else {
+        let error_message = `Error in server_info() ${this._baseUrlDict['path'] + apiendpoint}: ${innerErr.response?.status || ''} ${innerErr.response?.data || innerErr.message}`;
+        this._log('error', error_message);
+        throw this._wrapError(error_message, innerErr);
+      }
+    }
+
+    if (this._isDebug()) {
+      this._log('debug', `server_info() finished: ${JSON.stringify(retval)}`);
+    }
+    return retval;
+  }
+
+  /**
+   * Get the OTCSTicket for a call of the classic UI. The classic UI accepts the OTCSTicket as cookie LLCookie only.
+   *
+   * @param {string} baseUrlCS The URL to be called. I.e. http://content-server/otcs/cs.exe
+   * @returns {string} the OTCSTicket
+   */
+  async _otcsTicketForClassicUI(baseUrlCS) {
+    if (this._loginType === LoginType.OTCS_TICKET || this._loginType === LoginType.APIM_OTCS_TICKET) {
+      return this._ticket;
+    }
+
+    // login with OTDSTicket or Bearer Token: Content Server returns the OTCSTicket of the session in the header of every REST API response
+    const baseUrl = this._checkUrl(baseUrlCS);
+    let req_headers = {
+          'User-Agent': this._userAgent,
+          'Content-Type': 'application/json'
+    };
+    req_headers = this._addAuthHeader(req_headers);
+    const options = {
+        hostname: baseUrl['host'],
+        port: baseUrl['port'],
+        path: baseUrl['path'] + 'api/v1/auth',
+        method: 'GET',
+        headers: req_headers
+    };
+    const res = baseUrl['protocol'] === "https" ? await this.doCallHttps(null, options) : await this.doCallHttp(null, options);
+    const text = res['body'] ? res['body'].toString("utf8") : '';
+    const otcsTicket = (res['statusCode'] < 400 && res['headers']) ? res['headers']['otcsticket'] : '';
+    if (otcsTicket) {
+      return String(otcsTicket);
+    }
+    if (res['statusCode'] === 401) {
+      throw new LoginTimeoutException(`Error in livereport_run() ${res['url']}: ${res['statusCode']} ${text}`, res['statusCode'], text, res['url']);
+    }
+    throw new CSRestAPIException(`Error in livereport_run() ${res['url']}: ${res['statusCode']} - Content Server did not return an OTCSTicket in the response header. It is needed to call the classic URL of the LiveReport.`, res['statusCode'], text, res['url']);
+  }
+
+  /**
+   * Run a LiveReport and return its result - as if there was a REST API endpoint for it.
+   *
+   * Content Server has no REST API endpoint to run a LiveReport. This function calls the classic URL
+   * <baseUrlCS>?func=ll&objId=<nodeId>&objAction=RunReport and reads the result table of the returned page.
+   * - The call does not use the REST API path (.../api/...). Behind an API gateway (i.e. Azure APIM) the classic URL is normally not published: the function throws a CSRestAPIException which says so.
+   * - Only LiveReports with the display type 'Auto LiveReport' (table) can be read.
+   * - Content Server limits the number of rows (Record Limit of the LiveReport): see 'truncated' in the result.
+   * - The LiveReport is executed: if its SQL statement changes data, the data is changed.
+   *
+   * @param {string} baseUrlCS The URL to be called. I.e. http://content-server/otcs/cs.exe
+   * @param {number} nodeId The NodeID of the LiveReport.
+   * @param {object|Array} inputs The input values of the LiveReport (optional). As object by parameter name, I.e. { "inputLabel1": "0", "inputLabel2": "3000" } - a parameter which has its own name in the LiveReport (URL parameter) is passed with this name. As array in the order of the inputs, I.e. [ "0", "3000" ] -> inputLabel1, inputLabel2.
+   * @returns {object} the result of the LiveReport. I.e. { 'node_id': 195085, 'title': 'My LiveReport', 'columns': ['dataid', 'name'], 'data': [{ 'dataid': 2000, 'name': 'Enterprise' }], 'count': 1, 'truncated': false, 'message': '' }
+   *                   'data' has one object per row. Integer columns are returned as number, NULL as null and everything else as string (as shown by Content Server, i.e. dates in the format of the user). A second column with the same name gets the suffix _2.
+   *                   'truncated' is true if the Record Limit of the LiveReport was reached - 'message' contains the notice of Content Server.
+   */
+  livereport_run = async(baseUrlCS, nodeId, inputs) => {
+    if (this._isDebug()) {
+      this._log('debug', `livereport_run() start: baseUrlCS=${baseUrlCS}, nodeId=${nodeId}, inputs=${JSON.stringify(inputs)}`);
+    }
+
+    let classicHint = 'LiveReports are run with the classic URL of Content Server (<cs>?func=ll&objId=<id>&objAction=RunReport) - not with the REST API path (.../api/...). '
+                    + 'Check that this URL is reachable with the given base URL.';
+    if (this._apimEnabled) {
+      classicHint += ' The login type APIM_OTCS_TICKET calls an API gateway: a gateway normally publishes the REST API paths only, so a LiveReport cannot be run through it. Call Content Server directly or use a WebReport (webreport_nodeid_call) which has the LiveReport as data source.';
+    }
+
+    // no nexturl: RunReport does not need it and a value like / is rejected with 'Invalid nextURL' if the check of the nextURL is enabled
+    const params = { 'func': 'll', 'objId': nodeId, 'objAction': 'RunReport' };
+    if (Array.isArray(inputs)) {
+      inputs.forEach((value, i) => {
+        params[`inputLabel${i + 1}`] = (value === null || value === undefined) ? '' : String(value);
+      });
+    } else if (inputs !== null && inputs !== undefined && typeof inputs === 'object') {
+      for (const [key, value] of Object.entries(inputs)) {
+        params[key] = (value === null || value === undefined) ? '' : String(value);
+      }
+    } else if (inputs !== null && inputs !== undefined) {
+      throw new CSRestAPIException(`Error in livereport_run(): inputs must be an object or an array - got ${typeof inputs}.`, null, null, baseUrlCS);
+    }
+
+    const baseUrl = this._checkUrl(baseUrlCS);
+    // the classic URL: the CGI itself without a trailing slash
+    const cgiPath = baseUrl['path'].replace(/\/+$/, '');
+    const otcsTicket = await this._otcsTicketForClassicUI(baseUrlCS);
+
+    const req_headers = {
+          'User-Agent': this._userAgent,
+          'Cookie': `LLCookie=${otcsTicket}`
+    };
+    if (this._apimEnabled) {
+      req_headers['Authorization'] = `Bearer ${this._apimBearerToken}`;
+    }
+
+    const options = {
+        hostname: baseUrl['host'],
+        port: baseUrl['port'],
+        path: `${cgiPath}?${this._getUrlEncodedData(params)}`,
+        method: 'GET',
+        headers: req_headers
+    };
+
+    const res = baseUrl['protocol'] === "https" ? await this.doCallHttps(null, options) : await this.doCallHttp(null, options);
+    const status = res['statusCode'];
+    const text = res['body'] ? res['body'].toString("utf8") : '';
+    const url = `${baseUrl['protocol']}://${baseUrl['host']}:${baseUrl['port']}${cgiPath}`;
+
+    let error_message = '';
+    let loginTimeout = false;
+    if ([301, 302, 303, 307, 308].includes(status)) {
+      const location = String((res['headers'] || {})['location'] || '');
+      if (/otdsws\/login|func=ll\.login|func=otdsintegration/i.test(location)) {
+        loginTimeout = true;
+        error_message = `Error in livereport_run() ${url}: ${status} - Content Server redirects to the login page: the ticket is not valid anymore or it is not accepted.`;
+      } else {
+        error_message = `Error in livereport_run() ${url}: ${status} - unexpected redirect to ${location}. ${classicHint}`;
+      }
+    } else if (status === 401) {
+      loginTimeout = true;
+      error_message = `Error in livereport_run() ${url}: ${status} ${text}` + (this._apimEnabled ? ` ${classicHint}` : '');
+    } else if (status >= 400) {
+      error_message = `Error in livereport_run() ${url}: ${status} - the classic URL did not answer with the LiveReport. ${classicHint}`;
+    } else {
+      const parsed = livereportParse(text);
+      if (parsed.kind === 'result') {
+        const retval = { 'node_id': nodeId, 'title': parsed.title, 'columns': parsed.columns, 'data': parsed.data, 'count': parsed.count, 'truncated': parsed.truncated, 'message': parsed.message };
+        if (this._isDebug()) {
+          this._log('debug', `livereport_run() finished: ${JSON.stringify(retval)}`);
+        }
+        return retval;
+      } else if (parsed.kind === 'error') {
+        error_message = `Error in livereport_run() ${url}: Content Server answered with an error - ${parsed.message}`;
+      } else if (parsed.kind === 'inputs') {
+        const names = parsed.inputs.map((x) => x.prompt ? `${x.name} (${x.prompt})` : x.name).join(', ');
+        error_message = `Error in livereport_run() ${url}: the LiveReport needs input values - ${names}. Pass all of them with the parameter inputs.`;
+      } else if (parsed.kind === 'login') {
+        loginTimeout = true;
+        error_message = `Error in livereport_run() ${url}: Content Server answered with the login page: the ticket is not valid anymore or it is not accepted.`;
+      } else {
+        const contentType = String((res['headers'] || {})['content-type'] || '').toLowerCase();
+        if (contentType.includes('html') && text.includes('objAction')) {
+          error_message = `Error in livereport_run() ${url}: the page "${parsed.title || ''}" has no result table. Only LiveReports with the display type "Auto LiveReport" can be read - change the display type of the LiveReport or use a WebReport (webreport_nodeid_call) which has the LiveReport as data source.`;
+        } else {
+          error_message = `Error in livereport_run() ${url}: the answer is not a page of Content Server. ${classicHint}`;
+        }
+      }
+    }
+
+    this._log('error', error_message);
+    if (loginTimeout) {
+      throw new LoginTimeoutException(error_message, status, text, url);
+    }
+    throw new CSRestAPIException(error_message, status, text, url);
   }
 }
 

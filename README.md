@@ -5,7 +5,7 @@ The API documentation is available on [OpenText Developer](https://developer.ope
 A detailed documentation of this package is available [on GitHub](https://github.com/fitschgo/xecm_js).
 Our Homepage is: [xECM SuccessFactors Knowledge](https://www.xecm-successfactors.com/xecm-knowledge.html)
 
-Version 26.4 is tested against Content Server 25.4 and 26.4 - see [What is new in 26.4.1](#what-is-new-in-2641), [What is new in 26.4](#what-is-new-in-264) and [Obsolete REST API endpoints](#obsolete-rest-api-endpoints).
+Version 26.4 is tested against Content Server 25.4 and 26.4 - see [What is new in 26.4.2](#what-is-new-in-2642), [What is new in 26.4.1](#what-is-new-in-2641), [What is new in 26.4](#what-is-new-in-264) and [Obsolete REST API endpoints](#obsolete-rest-api-endpoints).
 
 # Quick start
 
@@ -612,6 +612,32 @@ The last parameter of the constructor is an optional object - after the (optiona
     let res = await csapi.webreport_nodeid_call(`${cshost}${cspath}`, wr_id, {'p_name': 'name', 'p_desc': 'description'});
 ```
 
+## LiveReport Functions
+Content Server has no REST API endpoint to run a LiveReport. `livereport_run()` calls the classic URL `<cs>?func=ll&objId=<id>&objAction=RunReport` and returns the result table of the page - as if it was an endpoint.
+```js
+    // run a LiveReport without inputs
+    let res = await csapi.livereport_run(`${cshost}${cspath}`, lr_id);
+    console.log(`${res['title']}: ${res['count']} rows, columns ${res['columns']}`);
+    for (const row of res['data']) {
+        console.log(row);              // i.e. { dataid: 2000, name: 'Enterprise', modifydate: '12/04/2026' }
+    }
+    if (res['truncated']) {
+        console.log(res['message']);   // i.e. 'Record limit of 100 was reached: results truncated.'
+    }
+
+    // run a LiveReport with inputs - by position (inputLabel1, inputLabel2, ...)
+    res = await csapi.livereport_run(`${cshost}${cspath}`, lr_id, [144, 'Contract%']);
+
+    // ... or by name: an input which has its own parameter name in the LiveReport is passed with this name
+    res = await csapi.livereport_run(`${cshost}${cspath}`, lr_id, {'inputLabel1': 144, 'pattern': 'Contract%'});
+```
+- The result is `{ 'node_id': number, 'title': string, 'columns': Array, 'data': Array of objects, 'count': number, 'truncated': boolean, 'message': string }`. Integer columns are returned as `number` (a value which is too big for a safe integer stays a `string`), `NULL` as `null`, everything else as `string` - as Content Server shows it, i.e. dates in the format of the user. A second column with the same name gets the suffix `_2`.
+- Only LiveReports with the display type **Auto LiveReport** can be read. The number of rows is limited by the **Record Limit** of the LiveReport (`truncated`).
+- The LiveReport is executed: if its SQL statement changes data, the data is changed.
+- A `CSRestAPIException` is thrown if Content Server answers with its error page (SQL error, no permission, unknown node), if input values are missing (the message names them) or if the page has no result table. A ticket which is not accepted throws a `LoginTimeoutException`.
+- The call does **not** use the REST API path (`.../api/...`). Behind an API gateway (`LoginType.APIM_OTCS_TICKET`, i.e. Azure APIM) the classic URL is normally not published: the exception says so. Use a WebReport with the LiveReport as data source in this case (`webreport_nodeid_call()`).
+- With a login by OTDSTicket or Bearer Token the function fetches the OTCSTicket of the session first (`GET api/v1/auth`): the classic URL accepts it as cookie `LLCookie` only.
+
 ## Server Information Functions
 ```js
     // ping Content Server
@@ -628,6 +654,29 @@ The last parameter of the constructor is an optional object - after the (optiona
 ```
 
 ## Basic API Functions - in case that something is not available in this class
+```js
+    // GET API Call - with the complete URL, optional URL parameters and optional additional HTTP headers
+    let res = await csapi.call_get(`${cshost}${cspath}/api/v1/nodes/2000/classifications`);
+    res = await csapi.call_get(`${cshost}${cspath}/api/v2/nodes/2000/nodes`, {'limit': 10}, {'Accept-Language': 'en'});
+    const jres = JSON.parse(res);    // every call returns the response as string
+
+    // POST API Call using form-url-encoded -> i.e. do fancy search
+    res = await csapi.call_post_form_url_encoded(`${cshost}${cspath}/api/v2/search`, { 'body': JSON.stringify({ 'where': 'OTName: "Personal Information" and OTSubType: 131 and OTLocation: 2006' })});
+
+    // POST API Call using form-data -> can be used to upload files
+    let params = { 'body': JSON.stringify({ 'type': 144, 'parent_id': parent_id, 'name': remote_filename }) };
+    let files = [{ 'param': 'file', 'filename': remote_filename, 'mimetype': 'application/octet-stream', 'data': fs.readFileSync(path.join(local_folder, local_filename)) }];
+    res = await csapi.call_post_form_data(`${cshost}${cspath}/api/v2/nodes`, params, files);
+
+    // PUT API Call
+    res = await csapi.call_put(`${cshost}${cspath}/api/v2/nodes/${node_id}/categories/${category_id}`, {'body': JSON.stringify(category)});
+
+    // DELETE API Call
+    res = await csapi.call_delete(`${cshost}${cspath}/api/v2/nodes/${node_id}/categories/${category_id}`);
+```
+A rejected call throws a `CSRestAPIException` (status 401: `LoginTimeoutException`).
+
+The calls can also be built by hand:
 ```js
     // GET API Call
     async function mainProg() {
@@ -664,6 +713,13 @@ The last parameter of the constructor is an optional object - after the (optiona
     mainProg();
 ```
 The result of `doCallHttp()` and `doCallHttps()` has the structure `{ 'statusCode': 200, 'body': Buffer, 'url': '...', 'headers': {} }`. If there is no response (connection refused, timeout) the `Error` of Node.js is thrown - with its `code`, i.e. `ECONNREFUSED` or `ETIMEDOUT`.
+
+# What is new in 26.4.2
+
+- New function `livereport_run()`: runs a LiveReport and returns its result (columns, rows, record limit notice) - see [LiveReport Functions](#livereport-functions). Content Server has no REST API endpoint for it: the function calls the classic URL and explains in its exception if this URL is not reachable, i.e. behind an API gateway.
+- Fixed: `server_info()` was documented but missing.
+- New basic functions `call_get()`, `call_post_form_url_encoded()`, `call_post_form_data()`, `call_put()` and `call_delete()` - as in the Python package: a call of any endpoint with the complete URL and the authentication of the login.
+- All existing calls keep working.
 
 # What is new in 26.4.1
 
