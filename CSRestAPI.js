@@ -1,6 +1,6 @@
 /*
  * Copyright (c) 2025-2026 Philipp Egger. All rights reserved.
- * xECM Human-Use License 1.0 - see the file LICENSE or https://www.xecm-successfactors.com/xecm-license.html
+ * xECM Human-Use License 1.1 - see the file LICENSE or https://www.xecm-successfactors.com/xecm-license.html
  * Free of charge for natural persons. No AI training and no use by AI systems. Violations will be prosecuted.
  */
 const http = require('http');
