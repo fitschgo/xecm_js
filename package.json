@@ -1,6 +1,6 @@
 {
   "name": "xecm",
-  "version": "26.4.2",
+  "version": "26.4.3",
   "description": "Simple NodeJS library to call Opentext Extended ECM REST API - without any 3rd party modules.",
   "main": "CSRestAPI.js",
   "files": [
@@ -20,5 +20,5 @@
     "otds"
   ],
   "author": "Philipp Egger",
-  "license": "MIT"
+  "license": "SEE LICENSE IN LICENSE"
 }
